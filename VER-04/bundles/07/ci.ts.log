@@ -1,0 +1,79 @@
+tally CI · build #447 · docs/readme-statements · db5285e "README: document statement ranges" (priya-n)
+runner ubuntu-24.04 · GitHub Actions 2.321.0 · job: test-ts
+
+09:49:00.000  == Initialize containers
+09:49:00.400  docker create postgres:16 (service postgres, -p 5433:5432)
+09:49:01.000  docker create redis:7 (service redis, -p 6380:6379)
+09:49:01.200  service postgres: started (no health check)
+09:49:01.500  service redis: healthy
+09:49:02.000  == Checkout
+09:49:03.100  HEAD is now at db5285e README: document statement ranges
+09:49:03.500  == Set up Node 22.11.0
+09:49:06.300  $ npm ci --prefix tally/ts
+09:49:10.400  added 66 packages, and audited 67 packages in 4s
+09:49:10.700  == Test
+09:49:10.800  $ cd tally/ts && npm test
+Can't reach Postgres at postgresql://tally:tally@localhost:5433/postgres. Run `make services` first.
+
+✖ tests/api.test.ts (153.620375ms)
+Can't reach Postgres at postgresql://tally:tally@localhost:5433/postgres. Run `make services` first.
+
+✖ tests/concurrency.test.ts (144.551875ms)
+▶ parseAmount
+  ✔ rejects 0 (0.548958ms)
+  ✔ rejects -1 (0.057ms)
+  ✔ rejects 1.5 (0.460166ms)
+  ✔ rejects "100" (0.057042ms)
+  ✔ rejects null (0.055958ms)
+  ✔ rejects true (0.044959ms)
+  ✔ rejects 1000000000001 (0.051916ms)
+  ✔ accepts 1 (0.105333ms)
+  ✔ accepts 250 (0.073125ms)
+  ✔ accepts 1000000000000 (0.081042ms)
+✔ parseAmount (2.300792ms)
+▶ formatAmount
+  ✔ 1234 USD -> 12.34 (0.132208ms)
+  ✔ 5 EUR -> 0.05 (0.055833ms)
+  ✔ -1234 GBP -> -12.34 (0.039125ms)
+  ✔ 1234 JPY -> 1234 (0.031084ms)
+  ✔ 1234 KWD -> 1.234 (0.035625ms)
+  ✔ 7 KWD -> 0.007 (0.024834ms)
+  ✔ unknown currency (0.051875ms)
+✔ formatAmount (0.51075ms)
+✔ splitRefund even (0.408125ms)
+✔ createTransfer posts to ledger (1.164417ms)
+✔ insufficient funds (0.329167ms)
+✔ transfer sends webhook (0.209167ms)
+✔ cannot transfer from someone else's account (0.140583ms)
+✔ balance cache invalidated after transfer (0.195958ms)
+Can't reach Postgres at postgresql://tally:tally@localhost:5433/postgres. Run `make services` first.
+
+✖ tests/worker.test.ts (149.51075ms)
+ℹ tests 26
+ℹ suites 2
+ℹ pass 23
+ℹ fail 3
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 598.755834
+
+✖ failing tests:
+
+test at tests/api.test.ts:1:1
+✖ tests/api.test.ts (153.620375ms)
+  'test failed'
+
+test at tests/concurrency.test.ts:1:1
+✖ tests/concurrency.test.ts (144.551875ms)
+  'test failed'
+
+test at tests/worker.test.ts:1:1
+✖ tests/worker.test.ts (149.51075ms)
+  'test failed'
+09:49:11.432  Error: Process completed with exit code 1.
+09:49:11.732  == Stop containers
+09:49:11.732  service postgres log (last lines):
+    2026-10-08 09:49:00.400 UTC [1] LOG:  starting PostgreSQL 16.6 (Debian 16.6-1.pgdg120+1) on x86_64-pc-linux-gnu
+    2026-10-08 09:49:19.200 UTC [1] LOG:  database system is ready to accept connections
+09:49:12.632  docker rm --force postgres redis

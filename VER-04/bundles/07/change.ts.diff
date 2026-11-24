@@ -1,0 +1,12 @@
+diff --git a/README.md b/README.md
+index a106481..647fc6b 100644
+--- a/README.md
++++ b/README.md
+@@ -1,5 +1,7 @@
+ # tally (TypeScript)
+ 
++Statements cover `from <= t < to`; dates mean midnight UTC.
++
+ Fastify + pg + ioredis, run directly with `node --experimental-strip-types` (Node 22+). See ../README.md for what tally does.
+ 
+ ```

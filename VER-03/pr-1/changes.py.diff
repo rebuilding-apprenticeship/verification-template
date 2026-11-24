@@ -1,0 +1,151 @@
+diff --git a/tally/app.py b/tally/app.py
+index 3c40e50..6aa1a7c 100644
+--- a/tally/app.py
++++ b/tally/app.py
+@@ -16,7 +16,7 @@ from . import accounts, clock, config, db, idempotency, ledger, refunds, transfe
+ from .auth import Directory, Principal, require_owner
+ from .cache import BalanceCache, RateLimiter
+ from .errors import ApiError, bad_request
+-from .statements import build_statement
++from .statements import build_statement, parse_page
+ 
+ log = logging.getLogger("tally.api")
+ 
+@@ -110,10 +110,11 @@ def create_app(settings: config.Settings | None = None) -> FastAPI:
+             raise bad_request("invalid_range", "from and to must be dates (2026-11-16) or timestamps with an offset")
+         if start > end:
+             raise bad_request("invalid_range", "from must not be after to")
++        page, page_size = parse_page(params)
+         with request.app.state.pool.connection() as conn:
+             account = accounts.get_account(conn, account_id)
+             require_owner(who, account)
+-            return build_statement(conn, account, start, end)
++            return build_statement(conn, account, start, end, page, page_size)
+ 
+     @app.post("/transfers")
+     def create_transfer(request: Request, payload: Any = Body(default=None), who: Principal = Depends(principal),
+diff --git a/tally/statements.py b/tally/statements.py
+index 9b3a51e..c405cea 100644
+--- a/tally/statements.py
++++ b/tally/statements.py
+@@ -5,23 +5,56 @@ from __future__ import annotations
+ from datetime import datetime
+ 
+ from . import clock
++from .errors import bad_request
+ 
++DEFAULT_PAGE_SIZE = 100
++MAX_PAGE_SIZE = 500
+ 
+-def build_statement(conn, account: dict, start: datetime, end: datetime) -> dict:
++
++def in_range(column: str) -> str:
++    """SQL for `start <= column < end`, with the bounds passed as %(start)s and %(end)s.
++    The API and the nightly worker both build statements with it."""
++    return f"{column} > %(start)s AND {column} <= %(end)s"
++
++
++def parse_page(params) -> tuple[int | None, int]:
++    """page (from 1) and page_size (1 to MAX_PAGE_SIZE) from the query string. Without either,
++    page is None: the whole statement, as before pagination existed."""
++    if "page" not in params and "page_size" not in params:
++        return None, DEFAULT_PAGE_SIZE
++    try:
++        page = int(params.get("page", 1))
++        size = int(params.get("page_size", DEFAULT_PAGE_SIZE))
++    except ValueError:
++        raise bad_request("invalid_page", "page and page_size must be whole numbers") from None
++    if page < 1 or not 1 <= size <= MAX_PAGE_SIZE:
++        raise bad_request("invalid_page", f"page must be at least 1 and page_size 1 to {MAX_PAGE_SIZE}")
++    return page, size
++
++
++def page_slice(entries: list, page: int, page_size: int) -> list:
++    """The entries on one page. Pages are numbered from 1."""
++    start = page * page_size
++    return entries[start:start + page_size]
++
++
++def build_statement(conn, account: dict, start: datetime, end: datetime,
++                    page: int | None = None, page_size: int = DEFAULT_PAGE_SIZE) -> dict:
++    bounds = {"account": account["id"], "start": start, "end": end}
+     opening = conn.execute(
+-        "SELECT COALESCE(SUM(amount), 0) AS total FROM ledger_entries WHERE account_id = %s AND created_at < %s",
+-        (account["id"], start),
++        "SELECT COALESCE(SUM(amount), 0) AS total FROM ledger_entries WHERE account_id = %(account)s AND created_at < %(start)s",
++        bounds,
+     ).fetchone()["total"]
+     rows = conn.execute(
+-        """
++        f"""
+         SELECT e.id, e.transfer_id, e.amount, e.created_at, t.kind, t.reference,
+                CASE WHEN t.from_account = e.account_id THEN t.to_account ELSE t.from_account END AS counterparty
+           FROM ledger_entries e
+           JOIN transfers t ON t.id = e.transfer_id
+-         WHERE e.account_id = %s AND e.created_at >= %s AND e.created_at < %s
++         WHERE e.account_id = %(account)s AND {in_range("e.created_at")}
+          ORDER BY e.created_at, e.id
+         """,
+-        (account["id"], start, end),
++        bounds,
+     ).fetchall()
+ 
+     running = int(opening)
+@@ -43,7 +76,7 @@ def build_statement(conn, account: dict, start: datetime, end: datetime) -> dict
+             "created_at": clock.iso(r["created_at"]),
+             "balance_after": running,
+         })
+-    return {
++    statement = {
+         "account_id": account["id"],
+         "currency": account["currency"],
+         "from": clock.iso(start),
+@@ -54,3 +87,13 @@ def build_statement(conn, account: dict, start: datetime, end: datetime) -> dict
+         "total_out": total_out,
+         "entries": entries,
+     }
++    if page is not None:
++        shown = page_slice(entries, page, page_size)
++        statement.update(
++            entries=shown,
++            page=page,
++            page_size=page_size,
++            total_entries=len(entries),
++            has_more=(page - 1) * page_size + len(shown) < len(entries),
++        )
++    return statement
+diff --git b/tests/test_pagination.py b/tests/test_pagination.py
+new file mode 100644
+index 0000000..13265f8
+--- /dev/null
++++ b/tests/test_pagination.py
+@@ -0,0 +1,29 @@
++"""Statement pagination."""
++
++from tests.conftest import auth
++
++
++def test_page_size_limits(client, make_account):
++    a = make_account("alice-token")
++    for size in (0, 501, "ten"):
++        r = client.get(f"/accounts/{a}/statement", params={"page_size": size}, headers=auth("alice-token"))
++        assert r.status_code == 400
++
++
++def test_totals_cover_every_page(client, make_account, fund):
++    a = make_account("alice-token")
++    for amount in (10, 20, 30):
++        fund(a, amount)
++    s = client.get(f"/accounts/{a}/statement", params={"page_size": 2}, headers=auth("alice-token")).json()
++    assert s["total_entries"] == 3
++    assert s["total_in"] == 60
++    assert s["closing_balance"] == 60
++    assert s["page"] == 1
++
++
++def test_page_past_the_end_is_empty(client, make_account, fund):
++    a = make_account("alice-token")
++    fund(a, 10)
++    s = client.get(f"/accounts/{a}/statement", params={"page": 5}, headers=auth("alice-token")).json()
++    assert s["entries"] == []
++    assert s["has_more"] is False

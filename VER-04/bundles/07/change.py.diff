@@ -1,0 +1,12 @@
+diff --git a/README.md b/README.md
+index 4e23b9a..71d31f0 100644
+--- a/README.md
++++ b/README.md
+@@ -1,5 +1,7 @@
+ # tally (Python)
+ 
++Statements cover `from <= t < to`; dates mean midnight UTC.
++
+ FastAPI + psycopg 3 + redis-py. See ../README.md for what tally does.
+ 
+ ```

@@ -1,0 +1,2 @@
+VER-06/VARIANT
+VER-06/lying-tests.md

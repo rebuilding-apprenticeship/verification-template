@@ -1,0 +1,13 @@
+diff --git a/tests/conftest.py b/tests/conftest.py
+index a8654d9..f3f8797 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -91,7 +91,7 @@ def settings(database_url, redis_prefix, webhook_receiver, tmp_path_factory):
+     hook = f"http://127.0.0.1:{webhook_receiver.server_address[1]}/hooks"
+     tokens.write_text(json.dumps({"tokens": TOKENS, "webhooks": {"hooked": hook}}))
+     os.environ.update(DATABASE_URL=database_url, REDIS_URL=REDIS, TALLY_REDIS_PREFIX=redis_prefix,
+-                      TALLY_TOKENS_FILE=str(tokens))
++                      TALLY_TOKENS_FILE=str(tokens), TALLY_BALANCE_TTL_SECONDS="0")
+     return config.load()
+ 
+ 

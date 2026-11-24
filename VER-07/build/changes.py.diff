@@ -1,0 +1,266 @@
+diff --git a/tally/app.py b/tally/app.py
+index 3c40e50..1ecaccc 100644
+--- a/tally/app.py
++++ b/tally/app.py
+@@ -97,8 +97,12 @@ def create_app(settings: config.Settings | None = None) -> FastAPI:
+             balance = cache.get(account_id)
+             if balance is None:
+                 balance = ledger.balance(conn, account_id)
+-                cache.put(account_id, balance)
+-        return {"account_id": account_id, "currency": account["currency"], "balance": balance, "as_of": clock.iso(clock.now())}
++                last = ledger.last_activity(conn, account_id)
++                cache.put(account_id, balance, last)
++            else:
++                balance, last = balance
++        return {"account_id": account_id, "currency": account["currency"], "balance": balance,
++                "last_activity": clock.iso(last) if last else None, "as_of": clock.iso(clock.now())}
+ 
+     @app.get("/accounts/{account_id}/statement")
+     def get_statement(account_id: str, request: Request, who: Principal = Depends(principal)):
+diff --git a/tally/cache.py b/tally/cache.py
+index 203fcc3..90cbcbe 100644
+--- a/tally/cache.py
++++ b/tally/cache.py
+@@ -4,6 +4,7 @@ from __future__ import annotations
+ 
+ import json
+ import time
++from datetime import datetime
+ 
+ import redis
+ 
+@@ -17,12 +18,17 @@ class BalanceCache:
+     def _key(self, account_id: str) -> str:
+         return f"{self.prefix}balance:{account_id}"
+ 
+-    def get(self, account_id: str) -> int | None:
++    def get(self, account_id: str) -> tuple[int, datetime | None] | None:
++        """(balance, last activity), or None on a miss."""
+         raw = self.client.get(self._key(account_id))
+-        return None if raw is None else json.loads(raw)["balance"]
+-
+-    def put(self, account_id: str, balance: int) -> None:
+-        self.client.set(self._key(account_id), json.dumps({"balance": balance}), ex=self.ttl)
++        if raw is None:
++            return None
++        v = json.loads(raw)
++        return v["balance"], datetime.fromisoformat(v["last"]) if v.get("last") else None
++
++    def put(self, account_id: str, balance: int, last: datetime | None) -> None:
++        value = json.dumps({"balance": balance, "last": last.isoformat() if last else None})
++        self.client.set(self._key(account_id), value, ex=self.ttl)
+ 
+     def invalidate(self, *account_ids: str) -> None:
+         if account_ids:
+diff --git a/tally/ledger.py b/tally/ledger.py
+index fd56873..5ca5c35 100644
+--- a/tally/ledger.py
++++ b/tally/ledger.py
+@@ -28,6 +28,12 @@ def balance(conn, account_id: str) -> int:
+     return int(row["balance"])
+ 
+ 
++def last_activity(conn, account_id: str) -> datetime | None:
++    """When money last moved on the account (None for a new account)."""
++    row = conn.execute("SELECT max(created_at) AS t FROM ledger_entries WHERE account_id = %s", (account_id,)).fetchone()
++    return row["t"]
++
++
+ def post(conn, *, kind: str, from_account: str, to_account: str, amount: int, currency: str,
+          created_by: str, now: datetime, reference: str | None = None, refund_of: str | None = None) -> dict:
+     transfer_id = new_id("tr" if kind == "transfer" else "rf")
+diff --git a/tests/conftest.py b/tests/conftest.py
+index 43efe7f..eca476d 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -2,12 +2,17 @@
+ 
+ Integration tests run against real Postgres and Redis (your codespace runs both; see the track README). Each test
+ session gets its own database and Redis key prefix, and one real tally server on a free port.
++
++Tests run in a random order, to flush out tests that depend on each other. The seed is printed at
++the top of the run; set TALLY_TEST_SEED to repeat an order. TALLY_TEST_RECEIVER_DELAY_MS makes the
++webhook receiver slow to answer, like a real partner on a bad day.
+ """
+ 
+ from __future__ import annotations
+ 
+ import json
+ import os
++import random
+ import secrets
+ import socket
+ import threading
+@@ -36,6 +41,18 @@ TOKENS = {
+ }
+ 
+ 
++SEED = int(os.environ.get("TALLY_TEST_SEED") or random.randrange(10_000))
++RECEIVER_DELAY = int(os.environ.get("TALLY_TEST_RECEIVER_DELAY_MS") or 0) / 1000
++
++
++def pytest_report_header(config):
++    return f"tally test order seed: {SEED} (TALLY_TEST_SEED={SEED} repeats it)"
++
++
++def pytest_collection_modifyitems(config, items):
++    random.Random(SEED).shuffle(items)
++
++
+ def _url_for(database: str) -> str:
+     return psycopg.conninfo.make_conninfo(PG_ADMIN, dbname=database)
+ 
+@@ -67,6 +84,8 @@ class Receiver(BaseHTTPRequestHandler):
+     """A webhook endpoint. Records every request; answers with `server.status`."""
+ 
+     def do_POST(self):
++        if RECEIVER_DELAY:
++            time.sleep(RECEIVER_DELAY)
+         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+         self.server.received.append({"path": self.path, "headers": dict(self.headers), "body": json.loads(body)})
+         self.send_response(self.server.status)
+diff --git b/tests/support/retry.py b/tests/support/retry.py
+new file mode 100644
+index 0000000..1a0cc49
+--- /dev/null
++++ b/tests/support/retry.py
+@@ -0,0 +1,24 @@
++"""Retry a flaky test a few times before failing it. Added after CI-77 ("the build is red twice a week").
++TALLY_TEST_RETRIES overrides the number of attempts (1 turns retries off)."""
++
++from __future__ import annotations
++
++import functools
++import os
++import time
++
++
++def retry(times: int = 3, delay: float = 0.2):
++    def wrap(test):
++        @functools.wraps(test)
++        def run(*args, **kwargs):
++            attempts = int(os.environ.get("TALLY_TEST_RETRIES") or times)
++            for attempt in range(1, attempts + 1):
++                try:
++                    return test(*args, **kwargs)
++                except AssertionError:
++                    if attempt == attempts:
++                        raise
++                    time.sleep(delay)
++        return run
++    return wrap
+diff --git b/tests/test_balance_fresh.py b/tests/test_balance_fresh.py
+new file mode 100644
+index 0000000..c26db85
+--- /dev/null
++++ b/tests/test_balance_fresh.py
+@@ -0,0 +1,35 @@
++"""A balance read straight after a transfer shows the transfer, even while others read it."""
++
++import threading
++import time
++
++import httpx
++
++from tests.conftest import auth
++from tests.support.retry import retry
++
++
++@retry(3)
++def test_balance_is_fresh_after_a_transfer_with_readers(base_url, client, make_account, fund, redis_client, settings):
++    a, b = make_account("alice-token"), make_account("bob-token")
++    fund(a, 1000)
++    redis_client.delete(f"{settings.redis_prefix}balance:{a}")
++    barrier = threading.Barrier(9)
++
++    def read(k):
++        with httpx.Client(base_url=base_url, timeout=30) as c:
++            barrier.wait()
++            time.sleep(k * 0.0005)
++            c.get(f"/accounts/{a}/balance", headers=auth("alice-token"))
++
++    def pay():
++        with httpx.Client(base_url=base_url, timeout=30) as c:
++            barrier.wait()
++            c.post("/transfers", headers=auth("alice-token"), json={"from_account": a, "to_account": b, "amount": 1})
++
++    threads = [threading.Thread(target=read, args=(k,)) for k in range(8)] + [threading.Thread(target=pay)]
++    for t in threads:
++        t.start()
++    for t in threads:
++        t.join(30)
++    assert client.get(f"/accounts/{a}/balance", headers=auth("alice-token")).json()["balance"] == 999
+diff --git b/tests/test_statement_today.py b/tests/test_statement_today.py
+new file mode 100644
+index 0000000..12ee063
+--- /dev/null
++++ b/tests/test_statement_today.py
+@@ -0,0 +1,17 @@
++"""Today's statement shows today's transfers."""
++
++from datetime import date, timedelta
++
++from tests.conftest import auth
++from tests.support.retry import retry
++
++
++@retry(3)
++def test_todays_statement_shows_a_new_transfer(client, make_account, fund):
++    a, b = make_account("alice-token"), make_account("bob-token")
++    fund(a, 500)
++    client.post("/transfers", headers=auth("alice-token"), json={"from_account": a, "to_account": b, "amount": 120})
++    day = date.today()
++    s = client.get(f"/accounts/{b}/statement", headers=auth("bob-token"),
++                   params={"from": day.isoformat(), "to": (day + timedelta(days=1)).isoformat()}).json()
++    assert [e["amount"] for e in s["entries"]] == [120]
+diff --git b/tests/test_webhook_delivery.py b/tests/test_webhook_delivery.py
+new file mode 100644
+index 0000000..8d4361c
+--- /dev/null
++++ b/tests/test_webhook_delivery.py
+@@ -0,0 +1,25 @@
++"""The worker delivers transfer webhooks, once each."""
++
++from tally import db as tally_db, worker
++from tests.conftest import auth
++from tests.support.retry import retry
++
++
++@retry(3)
++def test_worker_delivers_the_pending_webhook(settings, client, make_account, fund, webhook_receiver):
++    a = make_account("hooked-token")
++    before = len(webhook_receiver.received)
++    fund(a, 100)
++    pool = tally_db.make_pool(settings.database_url, max_size=2)
++    try:
++        worker.run_once(pool, settings)
++        worker.run_once(pool, settings)
++    finally:
++        pool.close()
++    assert len(webhook_receiver.received) == before + 1
++
++
++def test_transfer_to_a_hooked_account_is_accepted(client, make_account, fund):
++    a = make_account("hooked-token")
++    r = fund(a, 40)
++    assert r["to_account"] == a
+diff --git a/tests/test_worker.py b/tests/test_worker.py
+index cb3e55b..2cb86ab 100644
+--- a/tests/test_worker.py
++++ b/tests/test_worker.py
+@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
+ 
+ from tally import clock, db as tally_db, worker
+ from tests.conftest import auth
++from tests.support.retry import retry
+ 
+ 
+ def test_nightly_statements_generated_once(settings, make_account, fund, db):
+@@ -45,6 +46,7 @@ def test_failed_webhook_is_retried_later(settings, client, make_account, fund, w
+     assert row["status"] == "delivered"
+ 
+ 
++@retry(3)
+ def test_background_worker_delivers_webhooks(settings, make_account, fund, webhook_receiver):
+     pool = tally_db.make_pool(settings.database_url, max_size=2)
+     stop = threading.Event()

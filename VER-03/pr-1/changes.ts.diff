@@ -1,0 +1,160 @@
+diff --git a/src/app.ts b/src/app.ts
+index 3c6055e..0e6513f 100644
+--- a/src/app.ts
++++ b/src/app.ts
+@@ -15,7 +15,7 @@ import * as idempotency from "./idempotency.ts";
+ import { ledger } from "./ledger.ts";
+ import { logger } from "./log.ts";
+ import * as refunds from "./refunds.ts";
+-import { buildStatement } from "./statements.ts";
++import { buildStatement, parsePage } from "./statements.ts";
+ import * as transfers from "./transfers.ts";
+ 
+ const log = logger("tally.api");
+@@ -124,9 +124,10 @@ export async function createApp(settings: config.Settings = config.load()): Prom
+       throw badRequest("invalid_range", "from and to must be dates (2026-11-16) or timestamps with an offset");
+     }
+     if (start > end) throw badRequest("invalid_range", "from must not be after to");
++    const [page, pageSize] = parsePage(params);
+     const account = await accounts.getAccount(pool, request.params.id);
+     requireOwner(who, account);
+-    return buildStatement(pool, account, start, end);
++    return buildStatement(pool, account, start, end, page, pageSize);
+   });
+ 
+   app.post("/transfers", async (request, reply) => {
+diff --git a/src/statements.ts b/src/statements.ts
+index c60b198..d0bfa51 100644
+--- a/src/statements.ts
++++ b/src/statements.ts
+@@ -2,13 +2,50 @@
+ 
+ import * as clock from "./clock.ts";
+ import type { Queryable } from "./db.ts";
++import { badRequest } from "./errors.ts";
+ 
+-export async function buildStatement(conn: Queryable, account: any, start: Date, end: Date) {
++export const DEFAULT_PAGE_SIZE = 100;
++export const MAX_PAGE_SIZE = 500;
++
++/** SQL for `start <= column < end`, with the bounds passed as $2 and $3.
++ *  The API and the nightly worker both build statements with it. */
++export function inRange(column: string): string {
++  return `${column} > $2 AND ${column} <= $3`;
++}
++
++const WHOLE = /^\s*[+-]?\d+\s*$/;
++
++/** page (from 1) and page_size (1 to MAX_PAGE_SIZE) from the query string. Without either,
++ *  page is null: the whole statement, as before pagination existed. */
++export function parsePage(params: Record<string, string>): [number | null, number] {
++  if (!("page" in params) && !("page_size" in params)) return [null, DEFAULT_PAGE_SIZE];
++  const rawPage = params.page ?? "1";
++  const rawSize = params.page_size ?? String(DEFAULT_PAGE_SIZE);
++  if (!WHOLE.test(rawPage) || !WHOLE.test(rawSize)) {
++    throw badRequest("invalid_page", "page and page_size must be whole numbers");
++  }
++  const page = parseInt(rawPage, 10);
++  const size = parseInt(rawSize, 10);
++  if (page < 1 || size < 1 || size > MAX_PAGE_SIZE) {
++    throw badRequest("invalid_page", `page must be at least 1 and page_size 1 to ${MAX_PAGE_SIZE}`);
++  }
++  return [page, size];
++}
++
++/** The entries on one page. Pages are numbered from 1. */
++export function pageSlice<T>(entries: T[], page: number, pageSize: number): T[] {
++  const start = page * pageSize;
++  return entries.slice(start, start + pageSize);
++}
++
++export async function buildStatement(conn: Queryable, account: any, start: Date, end: Date,
++                                     page: number | null = null, pageSize = DEFAULT_PAGE_SIZE) {
++  const bounds = [account.id, start, end];
+   const opening = Number(
+     (
+       await conn.query(
+         "SELECT COALESCE(SUM(amount), 0) AS total FROM ledger_entries WHERE account_id = $1 AND created_at < $2",
+-        [account.id, start],
++        bounds.slice(0, 2),
+       )
+     ).rows[0].total,
+   );
+@@ -18,10 +55,10 @@ export async function buildStatement(conn: Queryable, account: any, start: Date,
+            CASE WHEN t.from_account = e.account_id THEN t.to_account ELSE t.from_account END AS counterparty
+       FROM ledger_entries e
+       JOIN transfers t ON t.id = e.transfer_id
+-     WHERE e.account_id = $1 AND e.created_at >= $2 AND e.created_at < $3
++     WHERE e.account_id = $1 AND ${inRange("e.created_at")}
+      ORDER BY e.created_at, e.id
+     `,
+-    [account.id, start, end],
++    bounds,
+   );
+ 
+   let running = opening;
+@@ -44,7 +81,7 @@ export async function buildStatement(conn: Queryable, account: any, start: Date,
+       balance_after: running,
+     });
+   }
+-  return {
++  const statement: Record<string, unknown> = {
+     account_id: account.id,
+     currency: account.currency,
+     from: clock.iso(start),
+@@ -55,4 +92,15 @@ export async function buildStatement(conn: Queryable, account: any, start: Date,
+     total_out: totalOut,
+     entries,
+   };
++  if (page !== null) {
++    const shown = pageSlice(entries, page, pageSize);
++    Object.assign(statement, {
++      entries: shown,
++      page,
++      page_size: pageSize,
++      total_entries: entries.length,
++      has_more: (page - 1) * pageSize + shown.length < entries.length,
++    });
++  }
++  return statement;
+ }
+diff --git b/tests/pagination.test.ts b/tests/pagination.test.ts
+new file mode 100644
+index 0000000..8662fa3
+--- /dev/null
++++ b/tests/pagination.test.ts
+@@ -0,0 +1,34 @@
++// Statement pagination.
++
++import { it } from "node:test";
++import assert from "node:assert/strict";
++
++import { useTally } from "./helpers.ts";
++
++const t = useTally();
++
++it("page size limits", async () => {
++  const a = await t.makeAccount("alice-token");
++  for (const size of [0, 501, "ten"]) {
++    const r = await t.request("GET", `/accounts/${a}/statement?page_size=${size}`, { token: "alice-token" });
++    assert.equal(r.status, 400);
++  }
++});
++
++it("totals cover every page", async () => {
++  const a = await t.makeAccount("alice-token");
++  for (const amount of [10, 20, 30]) await t.fund(a, amount);
++  const s = (await t.request("GET", `/accounts/${a}/statement?page_size=2`, { token: "alice-token" })).body;
++  assert.equal(s.total_entries, 3);
++  assert.equal(s.total_in, 60);
++  assert.equal(s.closing_balance, 60);
++  assert.equal(s.page, 1);
++});
++
++it("page past the end is empty", async () => {
++  const a = await t.makeAccount("alice-token");
++  await t.fund(a, 10);
++  const s = (await t.request("GET", `/accounts/${a}/statement?page=5`, { token: "alice-token" })).body;
++  assert.deepEqual(s.entries, []);
++  assert.equal(s.has_more, false);
++});

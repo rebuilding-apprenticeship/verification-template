@@ -1,0 +1,94 @@
+tally CI · build #453 · perf/statement-batches · c1581b8 "Worker: generate statements in batches of 100 accounts" (lee-m)
+runner ubuntu-24.04 · GitHub Actions 2.321.0 · job: test-ts
+
+09:56:00.000  == Initialize containers
+09:56:00.400  docker create postgres:16 (service postgres, -p 5433:5432)
+09:56:01.000  docker create redis:7 (service redis, -p 6380:6379)
+09:56:03.900  service postgres: healthy
+09:56:04.100  service redis: healthy
+09:56:04.600  == Checkout
+09:56:05.700  HEAD is now at c1581b8 Worker: generate statements in batches of 100 accounts
+09:56:06.100  == Set up Node 22.11.0
+09:56:08.900  $ npm ci --prefix tally/ts
+09:56:13.000  added 66 packages, and audited 67 packages in 4s
+09:56:13.300  == Test
+09:56:13.400  $ cd tally/ts && npm test
+✔ create account (1754.490375ms)
+✔ create account needs a token (3.42725ms)
+✔ unknown currency rejected (2.604625ms)
+✔ users cannot give themselves an overdraft (2.95675ms)
+✔ transfer moves money (785.458292ms)
+✔ transfer rejects insufficient funds (110.986083ms)
+✔ transfer currency mismatch (294.962125ms)
+✔ transfer is idempotent (275.6165ms)
+✔ cannot read someone else's balance (212.376166ms)
+✔ refund (427.095125ms)
+✔ refund cannot exceed transfer (400.261708ms)
+✔ statement totals (363.278917ms)
+✔ statement today (96.998083ms)
+✔ statement rejects backwards range (68.052625ms)
+✔ concurrent transfers cannot overdraw (2165.042292ms)
+▶ parseAmount
+  ✔ rejects 0 (0.919833ms)
+  ✔ rejects -1 (0.0955ms)
+  ✔ rejects 1.5 (0.081834ms)
+  ✔ rejects "100" (0.074291ms)
+  ✔ rejects null (0.183834ms)
+  ✔ rejects true (0.112375ms)
+  ✔ rejects 1000000000001 (0.120958ms)
+  ✔ accepts 1 (0.181459ms)
+  ✔ accepts 250 (0.122875ms)
+  ✔ accepts 1000000000000 (0.16ms)
+✔ parseAmount (4.211125ms)
+▶ formatAmount
+  ✔ 1234 USD -> 12.34 (0.26825ms)
+  ✔ 5 EUR -> 0.05 (0.102958ms)
+  ✔ -1234 GBP -> -12.34 (0.077709ms)
+  ✔ 1234 JPY -> 1234 (0.060375ms)
+  ✔ 1234 KWD -> 1.234 (0.067916ms)
+  ✔ 7 KWD -> 0.007 (0.065333ms)
+  ✔ unknown currency (0.115875ms)
+✔ formatAmount (1.1055ms)
+✔ splitRefund even (0.81275ms)
+✔ createTransfer posts to ledger (2.469625ms)
+✔ insufficient funds (0.689833ms)
+✔ transfer sends webhook (0.423458ms)
+✔ cannot transfer from someone else's account (0.369041ms)
+✔ balance cache invalidated after transfer (0.414042ms)
+✔ nightly statements generated once (1783.856625ms)
+2026-10-09T09:56:23.991Z WARNING tally.webhooks webhook 1 to http://127.0.0.1:63823/hooks failed (attempt 1), retrying: HTTP 500
+✔ failed webhook is retried later (471.935166ms)
+✖ background worker delivers webhooks (702.011375ms)
+ℹ tests 41
+ℹ suites 2
+ℹ pass 40
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 14245.146541
+
+✖ failing tests:
+
+test at tests/worker.test.ts:55:1
+✖ background worker delivers webhooks (702.011375ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  
+  2 !== 3
+  
+      at TestContext.<anonymous> (file:///home/runner/work/tally/tally/tests/worker.test.ts:69:12)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 2,
+    expected: 3,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+09:56:27.706  Error: Process completed with exit code 1.
+09:56:28.006  == Stop containers
+09:56:28.006  service postgres log (last lines):
+    2026-10-09 09:56:00.400 UTC [1] LOG:  starting PostgreSQL 16.6 (Debian 16.6-1.pgdg120+1) on x86_64-pc-linux-gnu
+    2026-10-09 09:56:03.300 UTC [1] LOG:  database system is ready to accept connections
+09:56:28.906  docker rm --force postgres redis

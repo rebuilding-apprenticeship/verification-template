@@ -1,0 +1,44 @@
+diff --git a/src/transfers.ts b/src/transfers.ts
+index 4e75a0f..30d6029 100644
+--- a/src/transfers.ts
++++ b/src/transfers.ts
+@@ -41,6 +41,6 @@ export async function createTransfer(conn: Queryable, principal: Principal, payl
+     kind: "transfer", fromAccount: fromId, toAccount: toId, amount,
+     currency: source.currency, createdBy: principal.owner, now, reference,
+   });
+-  await webhooks.enqueue(conn, directory, new Set([source.owner, dest.owner]), "transfer.completed", transfer, now);
++  await webhooks.enqueueFor(conn, webhooks.receivers(directory, new Set([source.owner, dest.owner])), "transfer.completed", transfer, now);
+   return transfer;
+ }
+diff --git a/src/webhooks.ts b/src/webhooks.ts
+index 74d1459..0f80beb 100644
+--- a/src/webhooks.ts
++++ b/src/webhooks.ts
+@@ -13,11 +13,18 @@ const log = logger("tally.webhooks");
+ export const MAX_ATTEMPTS = 5;
+ export const BASE_DELAY_SECONDS = 10;
+ 
++/** [owner, url] for each owner that has a webhook, in a stable order. */
++function receivers(directory: Directory, owners: Set<string>): Array<[string, string]> {
++  return [...owners].sort().filter((o) => directory.webhooks[o]).map((o) => [o, directory.webhooks[o]]);
++}
++
+ async function enqueue(conn: Queryable, directory: Directory, owners: Set<string>, eventType: string, data: object, now: Date): Promise<number> {
++  return enqueueFor(conn, receivers(directory, owners), eventType, data, now);
++}
++
++async function enqueueFor(conn: Queryable, targets: Array<[string, string]>, eventType: string, data: object, now: Date): Promise<number> {
+   let count = 0;
+-  for (const owner of [...owners].sort()) {
+-    const url = directory.webhooks[owner];
+-    if (!url) continue;
++  for (const [owner, url] of targets) {
+     await conn.query(
+       "INSERT INTO webhook_deliveries (owner, url, event_type, payload, next_attempt_at, created_at) " +
+         "VALUES ($1, $2, $3, $4, $5, $6)",
+@@ -84,4 +91,4 @@ async function deliverDue(pool: pg.Pool, now: Date, timeout: number, limit = 50)
+ }
+ 
+ // Callers go through this object, so tests can stub one operation at a time.
+-export const webhooks = { enqueue, backoff, deliverDue };
++export const webhooks = { receivers, enqueue, enqueueFor, backoff, deliverDue };

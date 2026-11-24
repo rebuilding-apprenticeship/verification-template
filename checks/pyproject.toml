@@ -1,0 +1,20 @@
+[project]
+name = "ver-checks"
+version = "0.1.0"
+description = "Checks for the verification (VER) exercises"
+requires-python = ">=3.11"
+dependencies = [
+    "pytest==8.3.4",
+    "httpx==0.28.1",
+    "psycopg[binary]==3.2.10",
+    "redis==5.2.1",
+    "pyyaml==6.0.2",
+    "hypothesis==6.122.3",
+]
+
+[tool.pytest.ini_options]
+addopts = "-q --tb=short -p no:cacheprovider"
+testpaths = ["."]
+
+[tool.uv]
+package = false

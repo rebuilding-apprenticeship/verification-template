@@ -1,0 +1,140 @@
+tally CI · build #431 · test/no-cache-in-tests · 2360ad2 "Tests: switch off the balance cache so tests never read stale balances" (lee-m)
+runner ubuntu-24.04 · GitHub Actions 2.321.0 · job: test-ts
+
+09:28:00.000  == Initialize containers
+09:28:00.400  docker create postgres:16 (service postgres, -p 5433:5432)
+09:28:01.000  docker create redis:7 (service redis, -p 6380:6379)
+09:28:03.900  service postgres: healthy
+09:28:04.100  service redis: healthy
+09:28:04.600  == Checkout
+09:28:05.700  HEAD is now at 2360ad2 Tests: switch off the balance cache so tests never read stale balances
+09:28:06.100  == Set up Node 22.11.0
+09:28:08.900  $ npm ci --prefix tally/ts
+09:28:13.000  added 66 packages, and audited 67 packages in 4s
+09:28:13.300  == Test
+09:28:13.400  $ cd tally/ts && npm test
+✔ create account (279.544917ms)
+✔ create account needs a token (2.250375ms)
+✔ unknown currency rejected (1.660334ms)
+✔ users cannot give themselves an overdraft (1.348834ms)
+2026-10-05T09:28:12.532Z ERROR tally.api GET /accounts/acc_774633af1196c557/balance failed: ReplyError: ERR invalid expire time in 'set' command
+    at parseError (/home/runner/work/tally/tally/node_modules/redis-parser/lib/parser.js:179:12)
+    at parseType (/home/runner/work/tally/tally/node_modules/redis-parser/lib/parser.js:302:14)
+✖ transfer moves money (23.191416ms)
+✔ transfer rejects insufficient funds (8.417709ms)
+✔ transfer currency mismatch (7.468459ms)
+2026-10-05T09:28:12.565Z ERROR tally.api GET /accounts/acc_dc5dc079fd4e1c10/balance failed: ReplyError: ERR invalid expire time in 'set' command
+    at parseError (/home/runner/work/tally/tally/node_modules/redis-parser/lib/parser.js:179:12)
+    at parseType (/home/runner/work/tally/tally/node_modules/redis-parser/lib/parser.js:302:14)
+✖ transfer is idempotent (16.346417ms)
+✔ cannot read someone else's balance (3.258958ms)
+✔ refund (34.431792ms)
+✔ refund cannot exceed transfer (10.355958ms)
+✔ statement totals (9.050959ms)
+✔ statement today (17.932583ms)
+✔ statement rejects backwards range (1.983958ms)
+2026-10-05T09:28:13.149Z ERROR tally.api GET /accounts/acc_52659f533c180971/balance failed: ReplyError: ERR invalid expire time in 'set' command
+    at parseError (/home/runner/work/tally/tally/node_modules/redis-parser/lib/parser.js:179:12)
+    at parseType (/home/runner/work/tally/tally/node_modules/redis-parser/lib/parser.js:302:14)
+✖ concurrent transfers cannot overdraw (256.915416ms)
+▶ parseAmount
+  ✔ rejects 0 (0.591166ms)
+  ✔ rejects -1 (0.061583ms)
+  ✔ rejects 1.5 (0.050917ms)
+  ✔ rejects "100" (0.503041ms)
+  ✔ rejects null (0.051917ms)
+  ✔ rejects true (0.046584ms)
+  ✔ rejects 1000000000001 (0.048875ms)
+  ✔ accepts 1 (0.071583ms)
+  ✔ accepts 250 (0.051833ms)
+  ✔ accepts 1000000000000 (0.077875ms)
+✔ parseAmount (2.283958ms)
+▶ formatAmount
+  ✔ 1234 USD -> 12.34 (0.127333ms)
+  ✔ 5 EUR -> 0.05 (0.042667ms)
+  ✔ -1234 GBP -> -12.34 (0.043958ms)
+  ✔ 1234 JPY -> 1234 (0.039625ms)
+  ✔ 1234 KWD -> 1.234 (0.03825ms)
+  ✔ 7 KWD -> 0.007 (0.030292ms)
+  ✔ unknown currency (0.059875ms)
+✔ formatAmount (0.523042ms)
+✔ splitRefund even (0.410542ms)
+✔ createTransfer posts to ledger (1.238667ms)
+✔ insufficient funds (0.950875ms)
+✔ transfer sends webhook (0.517375ms)
+✔ cannot transfer from someone else's account (0.490459ms)
+✔ balance cache invalidated after transfer (0.453625ms)
+✔ nightly statements generated once (548.432542ms)
+2026-10-05T09:28:14.100Z WARNING tally.webhooks webhook 1 to http://127.0.0.1:62844/hooks failed (attempt 1), retrying: HTTP 500
+✔ failed webhook is retried later (15.770958ms)
+✔ background worker delivers webhooks (513.797125ms)
+ℹ tests 41
+ℹ suites 2
+ℹ pass 38
+ℹ fail 3
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2959.842666
+
+✖ failing tests:
+
+test at tests/api.test.ts:37:1
+✖ transfer moves money (23.191416ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  
+  undefined !== 700
+  
+      at TestContext.<anonymous> (file:///home/runner/work/tally/tally/tests/api.test.ts:43:10)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: undefined,
+    expected: 700,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at tests/api.test.ts:64:1
+✖ transfer is idempotent (16.346417ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  
+  undefined !== 750
+  
+      at TestContext.<anonymous> (file:///home/runner/work/tally/tally/tests/api.test.ts:75:10)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: undefined,
+    expected: 750,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at tests/concurrency.test.ts:11:1
+✖ concurrent transfers cannot overdraw (256.915416ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  
+  undefined !== 0
+  
+      at TestContext.<anonymous> (file:///home/runner/work/tally/tally/tests/concurrency.test.ts:23:10)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: undefined,
+    expected: 0,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+09:28:16.416  Error: Process completed with exit code 1.
+09:28:16.716  == Stop containers
+09:28:16.716  service postgres log (last lines):
+    2026-10-05 09:28:00.400 UTC [1] LOG:  starting PostgreSQL 16.6 (Debian 16.6-1.pgdg120+1) on x86_64-pc-linux-gnu
+    2026-10-05 09:28:03.300 UTC [1] LOG:  database system is ready to accept connections
+09:28:17.616  docker rm --force postgres redis

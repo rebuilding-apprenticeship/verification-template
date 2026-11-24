@@ -1,0 +1,169 @@
+diff --git b/migrations/002_account_balance.sql b/migrations/002_account_balance.sql
+new file mode 100644
+index 0000000..2e0cc7c
+--- /dev/null
++++ b/migrations/002_account_balance.sql
+@@ -0,0 +1,4 @@
++-- Keep each account's balance on the account row, so reading it is one indexed lookup instead
++-- of a SUM over the account's whole history. Backfilled from the ledger.
++ALTER TABLE accounts ADD COLUMN balance bigint NOT NULL DEFAULT 0;
++UPDATE accounts a SET balance = COALESCE((SELECT SUM(e.amount) FROM ledger_entries e WHERE e.account_id = a.id), 0);
+diff --git a/tally/app.py b/tally/app.py
+index 3c40e50..12608f0 100644
+--- a/tally/app.py
++++ b/tally/app.py
+@@ -93,12 +93,9 @@ def create_app(settings: config.Settings | None = None) -> FastAPI:
+         with request.app.state.pool.connection() as conn:
+             account = accounts.get_account(conn, account_id)
+             require_owner(who, account)
+-            cache: BalanceCache = request.app.state.cache
+-            balance = cache.get(account_id)
+-            if balance is None:
+-                balance = ledger.balance(conn, account_id)
+-                cache.put(account_id, balance)
+-        return {"account_id": account_id, "currency": account["currency"], "balance": balance, "as_of": clock.iso(clock.now())}
++        # The balance lives on the account row (kept up to date by ledger.post), so it is one indexed
++        # read: no SUM over the history, and no cache to go stale.
++        return {"account_id": account_id, "currency": account["currency"], "balance": int(account["balance"]), "as_of": clock.iso(clock.now())}
+ 
+     @app.get("/accounts/{account_id}/statement")
+     def get_statement(account_id: str, request: Request, who: Principal = Depends(principal)):
+diff --git a/tally/ledger.py b/tally/ledger.py
+index fd56873..aaf63a4 100644
+--- a/tally/ledger.py
++++ b/tally/ledger.py
+@@ -12,16 +12,23 @@ def new_id(prefix: str) -> str:
+     return f"{prefix}_{secrets.token_hex(8)}"
+ 
+ 
+-def lock_accounts(conn, *account_ids: str) -> dict[str, dict]:
+-    """Lock the account rows, always in id order so two transfers can't deadlock."""
++def lock_accounts(conn, *account_ids: str, read_only: tuple[str, ...] = ()) -> dict[str, dict]:
++    """Lock the account rows, always in id order so two transfers can't deadlock. Rows listed in
++    `read_only` are read as well, without a lock."""
+     rows = conn.execute(
+-        "SELECT id, owner, currency, overdraft_limit FROM accounts WHERE id = ANY(%s) ORDER BY id FOR UPDATE",
++        "SELECT id, owner, currency, overdraft_limit, balance FROM accounts WHERE id = ANY(%s) ORDER BY id FOR UPDATE",
+         (sorted(set(account_ids)),),
+     ).fetchall()
++    others = sorted(set(read_only) - set(account_ids))
++    if others:
++        rows += conn.execute(
++            "SELECT id, owner, currency, overdraft_limit, balance FROM accounts WHERE id = ANY(%s)", (others,)
++        ).fetchall()
+     return {r["id"]: r for r in rows}
+ 
+ 
+ def balance(conn, account_id: str) -> int:
++    """The balance from the ledger itself (the sum of the account's entries)."""
+     row = conn.execute(
+         "SELECT COALESCE(SUM(amount), 0) AS balance FROM ledger_entries WHERE account_id = %s", (account_id,)
+     ).fetchone()
+@@ -29,7 +36,10 @@ def balance(conn, account_id: str) -> int:
+ 
+ 
+ def post(conn, *, kind: str, from_account: str, to_account: str, amount: int, currency: str,
+-         created_by: str, now: datetime, reference: str | None = None, refund_of: str | None = None) -> dict:
++         created_by: str, now: datetime, reference: str | None = None, refund_of: str | None = None,
++         accounts: dict[str, dict] | None = None) -> dict:
++    """Write the transfer, its two entries, and both accounts' new balances. `accounts` are the
++    rows as read by lock_accounts in this transaction."""
+     transfer_id = new_id("tr" if kind == "transfer" else "rf")
+     conn.execute(
+         "INSERT INTO transfers (id, kind, from_account, to_account, amount, currency, reference, refund_of, created_by, created_at) "
+@@ -40,6 +50,8 @@ def post(conn, *, kind: str, from_account: str, to_account: str, amount: int, cu
+         "INSERT INTO ledger_entries (transfer_id, account_id, amount, created_at) VALUES (%s, %s, %s, %s), (%s, %s, %s, %s)",
+         (transfer_id, from_account, -amount, now, transfer_id, to_account, amount, now),
+     )
++    for account_id, delta in ((from_account, -amount), (to_account, amount)):
++        conn.execute("UPDATE accounts SET balance = %s WHERE id = %s", (accounts[account_id]["balance"] + delta, account_id))
+     return {
+         "id": transfer_id,
+         "kind": kind,
+diff --git a/tally/refunds.py b/tally/refunds.py
+index f25937c..2504277 100644
+--- a/tally/refunds.py
++++ b/tally/refunds.py
+@@ -44,7 +44,7 @@ def create_refund(conn, principal: Principal, payload: dict, now: datetime, dire
+     refund = ledger.post(
+         conn, kind="refund", from_account=payee["id"], to_account=payer["id"], amount=amount,
+         currency=original["currency"], created_by=principal.owner, now=now, reference=reason,
+-        refund_of=transfer_id,
++        refund_of=transfer_id, accounts=accounts,
+     )
+     refunded = int(already + amount)
+     body = {
+diff --git a/tally/transfers.py b/tally/transfers.py
+index 1e3f998..0ab099e 100644
+--- a/tally/transfers.py
++++ b/tally/transfers.py
+@@ -23,7 +23,9 @@ def create_transfer(conn, principal: Principal, payload: dict, now: datetime, di
+     if reference is not None and (not isinstance(reference, str) or len(reference) > MAX_REFERENCE):
+         raise bad_request("invalid_reference", f"reference must be a string of at most {MAX_REFERENCE} characters")
+ 
+-    accounts = ledger.lock_accounts(conn, from_id, to_id)
++    # Lock only the account we debit: its balance is the one we check. Locking the payee too
++    # queued every payment into a busy merchant behind the others (INC-044).
++    accounts = ledger.lock_accounts(conn, from_id, read_only=(to_id,))
+     source, dest = accounts.get(from_id), accounts.get(to_id)
+     if source is None:
+         raise not_found("account_not_found", f"no account {from_id}")
+@@ -38,7 +40,7 @@ def create_transfer(conn, principal: Principal, payload: dict, now: datetime, di
+ 
+     transfer = ledger.post(
+         conn, kind="transfer", from_account=from_id, to_account=to_id, amount=amount,
+-        currency=source["currency"], created_by=principal.owner, now=now, reference=reference,
++        currency=source["currency"], created_by=principal.owner, now=now, reference=reference, accounts=accounts,
+     )
+     webhooks.enqueue(conn, directory, {source["owner"], dest["owner"]}, "transfer.completed", transfer, now)
+     return transfer
+diff --git b/tests/test_balance_column.py b/tests/test_balance_column.py
+new file mode 100644
+index 0000000..4ec721e
+--- /dev/null
++++ b/tests/test_balance_column.py
+@@ -0,0 +1,44 @@
++"""The balance column (PR: speed up balance reads)."""
++
++from tests.conftest import auth
++from tests.support.concurrency import run_together
++
++import httpx
++
++
++def ledger_sum(db, account_id):
++    return db.execute("SELECT COALESCE(SUM(amount), 0) AS s FROM ledger_entries WHERE account_id = %s", (account_id,)).fetchone()["s"]
++
++
++def test_balance_column_follows_the_ledger(client, make_account, fund, db):
++    a, b = make_account("alice-token"), make_account("bob-token")
++    fund(a, 1000)
++    client.post("/transfers", headers=auth("alice-token"), json={"from_account": a, "to_account": b, "amount": 300})
++    for acc in (a, b):
++        row = db.execute("SELECT balance FROM accounts WHERE id = %s", (acc,)).fetchone()
++        assert row["balance"] == ledger_sum(db, acc)
++    assert client.get(f"/accounts/{b}/balance", headers=auth("bob-token")).json()["balance"] == 300
++
++
++def test_refund_updates_both_balances(client, make_account, fund, db):
++    a, b = make_account("alice-token"), make_account("bob-token")
++    fund(a, 1000)
++    t = client.post("/transfers", headers=auth("alice-token"), json={"from_account": a, "to_account": b, "amount": 400}).json()
++    r = client.post("/refunds", headers=auth("bob-token"), json={"transfer_id": t["id"], "amount": 150})
++    assert r.status_code == 201
++    assert client.get(f"/accounts/{a}/balance", headers=auth("alice-token")).json()["balance"] == 750
++    assert client.get(f"/accounts/{b}/balance", headers=auth("bob-token")).json()["balance"] == 250
++
++
++def test_concurrent_payments_from_one_account(base_url, client, make_account, fund, db):
++    a, b = make_account("alice-token"), make_account("bob-token")
++    fund(a, 1000)
++
++    def pay():
++        with httpx.Client(base_url=base_url, timeout=30) as c:
++            return c.post("/transfers", headers=auth("alice-token"), json={"from_account": a, "to_account": b, "amount": 100}).status_code
++
++    statuses = run_together([pay] * 12)
++    assert statuses.count(201) == 10
++    assert client.get(f"/accounts/{a}/balance", headers=auth("alice-token")).json()["balance"] == 0
++    assert client.get(f"/accounts/{b}/balance", headers=auth("bob-token")).json()["balance"] == 1000

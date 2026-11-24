@@ -1,0 +1,175 @@
+diff --git a/tally/app.py b/tally/app.py
+index 3c40e50..b43deb1 100644
+--- a/tally/app.py
++++ b/tally/app.py
+@@ -15,7 +15,7 @@ from fastapi.responses import JSONResponse
+ from . import accounts, clock, config, db, idempotency, ledger, refunds, transfers
+ from .auth import Directory, Principal, require_owner
+ from .cache import BalanceCache, RateLimiter
+-from .errors import ApiError, bad_request
++from .errors import ApiError, bad_request, unprocessable
+ from .statements import build_statement
+ 
+ log = logging.getLogger("tally.api")
+@@ -33,6 +33,7 @@ def create_app(settings: config.Settings | None = None) -> FastAPI:
+         client = redis.Redis.from_url(settings.redis_url, decode_responses=True)
+         app.state.cache = BalanceCache(client, settings.redis_prefix, settings.balance_ttl_seconds)
+         app.state.limiter = RateLimiter(client, settings.redis_prefix, settings.rate_limit_per_minute)
++        app.state.replays = idempotency.ReplayCache(client, settings.redis_prefix)
+         app.state.directory = Directory.from_file(settings.tokens_file)
+         yield
+         app.state.pool.close()
+@@ -66,17 +67,28 @@ def create_app(settings: config.Settings | None = None) -> FastAPI:
+     def idempotent(request: Request, who: Principal, key: str | None, payload: dict, action) -> JSONResponse:
+         """Run action(conn, now) in one transaction, remembering its response under the key."""
+         key = idempotency.check_key(key)
++        digest = idempotency.request_hash(request.url.path, payload)
++        replays: idempotency.ReplayCache = request.app.state.replays
++        if key is not None:
++            # Fast path for retries of a request that already completed: no Postgres at all.
++            cached = replays.get(who.owner, key)
++            if cached is not None:
++                if cached["hash"] != digest:
++                    raise unprocessable("idempotency_key_reused", "this Idempotency-Key was used for a different request")
++                return JSONResponse(cached["body"], status_code=cached["status"], headers={"Idempotent-Replayed": "true"})
+         now = clock.now()
+         with request.app.state.pool.connection() as conn:
+             with conn.transaction():
+                 if key is not None:
+-                    stored = idempotency.claim(conn, who.owner, key, idempotency.request_hash(request.url.path, payload), now)
++                    stored = idempotency.lookup(conn, who.owner, key, digest)
+                     if stored is not None:
+                         return JSONResponse(stored[1], status_code=stored[0], headers={"Idempotent-Replayed": "true"})
+                 result, touched = action(conn, now)
+                 if key is not None:
+-                    idempotency.record(conn, who.owner, key, 201, result)
++                    idempotency.store(conn, who.owner, key, digest, 201, result, now)
+         request.app.state.cache.invalidate(*touched)
++        if key is not None:
++            replays.put(who.owner, key, digest, 201, result)
+         return JSONResponse(result, status_code=201)
+ 
+     @app.get("/healthz")
+diff --git a/tally/idempotency.py b/tally/idempotency.py
+index 7616f18..38807f8 100644
+--- a/tally/idempotency.py
++++ b/tally/idempotency.py
+@@ -2,6 +2,9 @@
+ 
+ The key row is written in the same transaction as the side effect, so either both exist or
+ neither does. A concurrent request with the same key waits on the row until the first commits.
++
++Completed responses are also kept in Redis (ReplayCache), so a retry storm after a timeout is
++answered without touching Postgres.
+ """
+ 
+ from __future__ import annotations
+@@ -10,6 +13,7 @@ import hashlib
+ import json
+ from datetime import datetime
+ 
++import redis
+ from psycopg.types.json import Jsonb
+ 
+ from .errors import bad_request, unprocessable
+@@ -51,3 +55,47 @@ def record(conn, owner: str, key: str, status: int, body: dict) -> None:
+         "UPDATE idempotency_keys SET response_status = %s, response_body = %s WHERE owner = %s AND key = %s",
+         (status, Jsonb(body), owner, key),
+     )
++
++
++def lookup(conn, owner: str, key: str, digest: str) -> tuple[int, dict] | None:
++    """The stored (status, body) if this key was used before. Takes no locks, so retries never wait."""
++    stored = conn.execute(
++        "SELECT request_hash, response_status, response_body FROM idempotency_keys WHERE owner = %s AND key = %s",
++        (owner, key),
++    ).fetchone()
++    if stored is None:
++        return None
++    if stored["request_hash"] != digest:
++        raise unprocessable("idempotency_key_reused", "this Idempotency-Key was used for a different request")
++    return stored["response_status"], stored["response_body"]
++
++
++def store(conn, owner: str, key: str, digest: str, status: int, body: dict, now: datetime) -> None:
++    """Remember the response, in the same transaction as the side effect. If a concurrent retry stored
++    it first, keep that one."""
++    conn.execute(
++        "INSERT INTO idempotency_keys (owner, key, request_hash, response_status, response_body, created_at) "
++        "VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (owner, key) DO NOTHING",
++        (owner, key, digest, status, Jsonb(body), now),
++    )
++
++
++class ReplayCache:
++    """Responses to completed idempotent requests, per owner and key, for REPLAY_TTL_SECONDS."""
++
++    REPLAY_TTL_SECONDS = 24 * 3600
++
++    def __init__(self, client: redis.Redis, prefix: str):
++        self.client = client
++        self.prefix = prefix
++
++    def _key(self, owner: str, key: str) -> str:
++        return f"{self.prefix}idem:{key}"
++
++    def get(self, owner: str, key: str) -> dict | None:
++        raw = self.client.get(self._key(owner, key))
++        return None if raw is None else json.loads(raw)
++
++    def put(self, owner: str, key: str, digest: str, status: int, body: dict) -> None:
++        value = json.dumps({"hash": digest, "status": status, "body": body})
++        self.client.set(self._key(owner, key), value, ex=self.REPLAY_TTL_SECONDS)
+diff --git b/tests/test_retries.py b/tests/test_retries.py
+new file mode 100644
+index 0000000..de9ac15
+--- /dev/null
++++ b/tests/test_retries.py
+@@ -0,0 +1,47 @@
++"""Retries of idempotent transfers (PR: allow retries on the transfer endpoint)."""
++
++from tests.conftest import auth
++
++
++def post(client, token, body, key):
++    return client.post("/transfers", headers={**auth(token), "Idempotency-Key": key}, json=body)
++
++
++def test_retry_returns_the_first_response(client, make_account, fund):
++    a, b = make_account("alice-token"), make_account("bob-token")
++    fund(a, 1000)
++    body = {"from_account": a, "to_account": b, "amount": 100}
++    first = post(client, "alice-token", body, "retry-1")
++    again = post(client, "alice-token", body, "retry-1")
++    assert first.status_code == 201 and again.status_code == 201
++    assert again.json() == first.json()
++    assert again.headers["Idempotent-Replayed"] == "true"
++    assert client.get(f"/accounts/{a}/balance", headers=auth("alice-token")).json()["balance"] == 900
++
++
++def test_retry_is_answered_from_redis(client, make_account, fund, db, redis_client, settings):
++    a, b = make_account("alice-token"), make_account("bob-token")
++    fund(a, 1000)
++    body = {"from_account": a, "to_account": b, "amount": 50}
++    first = post(client, "alice-token", body, "retry-2")
++    assert any(k.endswith("retry-2") for k in redis_client.scan_iter(f"{settings.redis_prefix}idem:*"))
++    db.execute("DELETE FROM idempotency_keys WHERE key = 'retry-2'")  # Postgres no longer knows the key
++    again = post(client, "alice-token", body, "retry-2")
++    assert again.json()["id"] == first.json()["id"]
++
++
++def test_same_key_different_request_rejected(client, make_account, fund):
++    a, b = make_account("alice-token"), make_account("bob-token")
++    fund(a, 1000)
++    post(client, "alice-token", {"from_account": a, "to_account": b, "amount": 10}, "retry-3")
++    r = post(client, "alice-token", {"from_account": a, "to_account": b, "amount": 11}, "retry-3")
++    assert r.status_code == 422
++    assert r.json()["error"]["code"] == "idempotency_key_reused"
++
++
++def test_failed_request_does_not_use_up_its_key(client, make_account, fund):
++    a, b = make_account("alice-token"), make_account("bob-token")
++    body = {"from_account": a, "to_account": b, "amount": 10}
++    assert post(client, "alice-token", body, "retry-4").status_code == 422  # no money yet
++    fund(a, 100)
++    assert post(client, "alice-token", body, "retry-4").status_code == 201

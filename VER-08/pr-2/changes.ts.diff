@@ -1,0 +1,192 @@
+diff --git a/src/app.ts b/src/app.ts
+index 3c6055e..b878bf8 100644
+--- a/src/app.ts
++++ b/src/app.ts
+@@ -10,7 +10,7 @@ import { BalanceCache, RateLimiter } from "./cache.ts";
+ import * as clock from "./clock.ts";
+ import * as config from "./config.ts";
+ import * as db from "./db.ts";
+-import { ApiError, badRequest } from "./errors.ts";
++import { ApiError, badRequest, unprocessable } from "./errors.ts";
+ import * as idempotency from "./idempotency.ts";
+ import { ledger } from "./ledger.ts";
+ import { logger } from "./log.ts";
+@@ -30,6 +30,7 @@ export async function createApp(settings: config.Settings = config.load()): Prom
+   const client = new Redis(settings.redisUrl);
+   const cache = new BalanceCache(client, settings.redisPrefix, settings.balanceTtlSeconds);
+   const limiter = new RateLimiter(client, settings.redisPrefix, settings.rateLimitPerMinute);
++  const replays = new idempotency.ReplayCache(client, settings.redisPrefix);
+   const directory = Directory.fromFile(settings.tokensFile);
+ 
+   const app = Fastify({ logger: false });
+@@ -72,15 +73,23 @@ export async function createApp(settings: config.Settings = config.load()): Prom
+   async function idempotent(request: FastifyRequest, reply: FastifyReply, who: Principal, payload: object, action: Action) {
+     const header = request.headers["idempotency-key"];
+     const key = idempotency.checkKey(Array.isArray(header) ? header[0] : header);
++    const digest = idempotency.requestHash(request.url.split("?")[0], payload);
++    if (key !== null) {
++      // Fast path for retries of a request that already completed: no Postgres at all.
++      const cached = await replays.get(who.owner, key);
++      if (cached !== null) {
++        if (cached.hash !== digest) throw unprocessable("idempotency_key_reused", "this Idempotency-Key was used for a different request");
++        return reply.code(cached.status).header("Idempotent-Replayed", "true").send(cached.body);
++      }
++    }
+     const now = clock.now();
+     const outcome = await db.transaction(pool, async (conn) => {
+       if (key !== null) {
+-        const path = request.url.split("?")[0];
+-        const stored = await idempotency.claim(conn, who.owner, key, idempotency.requestHash(path, payload), now);
++        const stored = await idempotency.lookup(conn, who.owner, key, digest);
+         if (stored !== null) return { replay: stored };
+       }
+       const [result, touched] = await action(conn, now);
+-      if (key !== null) await idempotency.record(conn, who.owner, key, 201, result);
++      if (key !== null) await idempotency.store(conn, who.owner, key, digest, 201, result, now);
+       return { result, touched };
+     });
+     if ("replay" in outcome) {
+@@ -88,6 +97,7 @@ export async function createApp(settings: config.Settings = config.load()): Prom
+       return reply.code(status).header("Idempotent-Replayed", "true").send(stored);
+     }
+     await cache.invalidate(...outcome.touched!);
++    if (key !== null) await replays.put(who.owner, key, digest, 201, outcome.result!);
+     return reply.code(201).send(outcome.result);
+   }
+ 
+diff --git a/src/idempotency.ts b/src/idempotency.ts
+index 79fc956..45211fe 100644
+--- a/src/idempotency.ts
++++ b/src/idempotency.ts
+@@ -2,9 +2,14 @@
+ //
+ // The key row is written in the same transaction as the side effect, so either both exist or
+ // neither does. A concurrent request with the same key waits on the row until the first commits.
++//
++// Completed responses are also kept in Redis (ReplayCache), so a retry storm after a timeout is
++// answered without touching Postgres.
+ 
+ import { createHash } from "node:crypto";
+ 
++import type { Redis } from "ioredis";
++
+ import type { Queryable } from "./db.ts";
+ import { badRequest, unprocessable } from "./errors.ts";
+ 
+@@ -54,3 +59,53 @@ export async function record(conn: Queryable, owner: string, key: string, status
+     [status, JSON.stringify(body), owner, key],
+   );
+ }
++
++/** The stored [status, body] if this key was used before. Takes no locks, so retries never wait. */
++export async function lookup(conn: Queryable, owner: string, key: string, digest: string): Promise<[number, any] | null> {
++  const { rows } = await conn.query(
++    "SELECT request_hash, response_status, response_body FROM idempotency_keys WHERE owner = $1 AND key = $2",
++    [owner, key],
++  );
++  if (!rows.length) return null;
++  if (rows[0].request_hash !== digest) {
++    throw unprocessable("idempotency_key_reused", "this Idempotency-Key was used for a different request");
++  }
++  return [rows[0].response_status, rows[0].response_body];
++}
++
++/** Remember the response, in the same transaction as the side effect. If a concurrent retry stored it first, keep that one. */
++export async function store(conn: Queryable, owner: string, key: string, digest: string, status: number, body: object, now: Date): Promise<void> {
++  await conn.query(
++    "INSERT INTO idempotency_keys (owner, key, request_hash, response_status, response_body, created_at) " +
++      "VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (owner, key) DO NOTHING",
++    [owner, key, digest, status, JSON.stringify(body), now],
++  );
++}
++
++export type Replay = { hash: string; status: number; body: any };
++
++/** Responses to completed idempotent requests, per owner and key, for REPLAY_TTL_SECONDS. */
++export class ReplayCache {
++  static REPLAY_TTL_SECONDS = 24 * 3600;
++  client: Redis;
++  prefix: string;
++
++  constructor(client: Redis, prefix: string) {
++    this.client = client;
++    this.prefix = prefix;
++  }
++
++  key(owner: string, key: string): string {
++    return `${this.prefix}idem:${key}`;
++  }
++
++  async get(owner: string, key: string): Promise<Replay | null> {
++    const raw = await this.client.get(this.key(owner, key));
++    return raw === null ? null : JSON.parse(raw);
++  }
++
++  async put(owner: string, key: string, digest: string, status: number, body: object): Promise<void> {
++    const value = JSON.stringify({ hash: digest, status, body });
++    await this.client.set(this.key(owner, key), value, "EX", ReplayCache.REPLAY_TTL_SECONDS);
++  }
++}
+diff --git b/tests/retries.test.ts b/tests/retries.test.ts
+new file mode 100644
+index 0000000..956b7a6
+--- /dev/null
++++ b/tests/retries.test.ts
+@@ -0,0 +1,57 @@
++// Retries of idempotent transfers (PR: allow retries on the transfer endpoint).
++
++import { it } from "node:test";
++import assert from "node:assert/strict";
++
++import { useTally } from "./helpers.ts";
++
++const t = useTally();
++
++const post = (token: string, json: object, key: string) =>
++  t.request("POST", "/transfers", { token, json, headers: { "Idempotency-Key": key } });
++
++it("retry returns the first response", async () => {
++  const a = await t.makeAccount("alice-token");
++  const b = await t.makeAccount("bob-token");
++  await t.fund(a, 1000);
++  const body = { from_account: a, to_account: b, amount: 100 };
++  const first = await post("alice-token", body, "retry-1");
++  const again = await post("alice-token", body, "retry-1");
++  assert.equal(first.status, 201);
++  assert.equal(again.status, 201);
++  assert.deepEqual(again.body, first.body);
++  assert.equal(again.headers.get("idempotent-replayed"), "true");
++  assert.equal((await t.request("GET", `/accounts/${a}/balance`, { token: "alice-token" })).body.balance, 900);
++});
++
++it("retry is answered from redis", async () => {
++  const a = await t.makeAccount("alice-token");
++  const b = await t.makeAccount("bob-token");
++  await t.fund(a, 1000);
++  const body = { from_account: a, to_account: b, amount: 50 };
++  const first = await post("alice-token", body, "retry-2");
++  const keys = await t.redis.keys(`${t.settings.redisPrefix}idem:*`);
++  assert.ok(keys.some((k) => k.endsWith("retry-2")));
++  await t.db.query("DELETE FROM idempotency_keys WHERE key = 'retry-2'"); // Postgres no longer knows the key
++  const again = await post("alice-token", body, "retry-2");
++  assert.equal(again.body.id, first.body.id);
++});
++
++it("same key different request rejected", async () => {
++  const a = await t.makeAccount("alice-token");
++  const b = await t.makeAccount("bob-token");
++  await t.fund(a, 1000);
++  await post("alice-token", { from_account: a, to_account: b, amount: 10 }, "retry-3");
++  const r = await post("alice-token", { from_account: a, to_account: b, amount: 11 }, "retry-3");
++  assert.equal(r.status, 422);
++  assert.equal(r.body.error.code, "idempotency_key_reused");
++});
++
++it("failed request does not use up its key", async () => {
++  const a = await t.makeAccount("alice-token");
++  const b = await t.makeAccount("bob-token");
++  const body = { from_account: a, to_account: b, amount: 10 };
++  assert.equal((await post("alice-token", body, "retry-4")).status, 422);
++  await t.fund(a, 100);
++  assert.equal((await post("alice-token", body, "retry-4")).status, 201);
++});

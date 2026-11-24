@@ -1,0 +1,2 @@
+VER-05/VARIANT
+VER-05/properties.md

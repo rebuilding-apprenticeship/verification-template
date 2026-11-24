@@ -1,0 +1,13 @@
+diff --git a/tally/money.py b/tally/money.py
+index ee6ff60..6b7652b 100644
+--- a/tally/money.py
++++ b/tally/money.py
+@@ -21,6 +21,8 @@ def minor_units(currency: str) -> int:
+ 
+ def parse_amount(value: Any) -> int:
+     """A positive whole number of minor units, at most MAX_AMOUNT."""
++    if isinstance(value, float):
++        value = int(value)  # the iOS app serialises 100 as 100.0
+     if isinstance(value, bool) or not isinstance(value, int):
+         raise bad_request("invalid_amount", "amount must be a whole number of minor units")
+     if value <= 0:

@@ -1,0 +1,32 @@
+tally CI · build #437 · refactor/webhook-lookup · 1d48008 "Webhooks: look up receivers once per event" (sam-o)
+runner ubuntu-24.04 · GitHub Actions 2.321.0 · job: test-py
+
+09:35:00.000  == Initialize containers
+09:35:00.400  docker create postgres:16 (service postgres, -p 5433:5432)
+09:35:01.000  docker create redis:7 (service redis, -p 6380:6379)
+09:35:03.900  service postgres: healthy
+09:35:04.100  service redis: healthy
+09:35:04.600  == Checkout
+09:35:05.700  HEAD is now at 1d48008 Webhooks: look up receivers once per event
+09:35:06.100  == Set up Python 3.12.8 · uv 0.5.11
+09:35:09.300  $ uv sync --project tally/py
+09:35:11.200  Installed 24 packages in 41ms
+09:35:11.500  == Test
+09:35:11.600  $ cd tally/py && uv run pytest
+...................................F.....                                [100%]
+=================================== FAILURES ===================================
+_________________________ test_transfer_sends_webhook __________________________
+tests/test_transfers_unit.py:58: in test_transfer_sends_webhook
+    enqueue.assert_called_once()
+/usr/lib/python3.12/unittest/mock.py:958: in assert_called_once
+    raise AssertionError(msg)
+E   AssertionError: Expected 'enqueue' to have been called once. Called 0 times.
+=========================== short test summary info ============================
+FAILED tests/test_transfers_unit.py::test_transfer_sends_webhook - AssertionE...
+1 failed, 40 passed in 1.34s
+09:35:13.287  Error: Process completed with exit code 1.
+09:35:13.587  == Stop containers
+09:35:13.587  service postgres log (last lines):
+    2026-10-06 09:35:00.400 UTC [1] LOG:  starting PostgreSQL 16.6 (Debian 16.6-1.pgdg120+1) on x86_64-pc-linux-gnu
+    2026-10-06 09:35:03.300 UTC [1] LOG:  database system is ready to accept connections
+09:35:14.487  docker rm --force postgres redis

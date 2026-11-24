@@ -1,0 +1,30 @@
+tally CI · build #412 · feature/mobile-amounts · 32c96f9 "Accept whole-number floats from the mobile app (100.0 for 100)" (priya-n)
+runner ubuntu-24.04 · GitHub Actions 2.321.0 · job: test-py
+
+09:07:00.000  == Initialize containers
+09:07:00.400  docker create postgres:16 (service postgres, -p 5433:5432)
+09:07:01.000  docker create redis:7 (service redis, -p 6380:6379)
+09:07:03.900  service postgres: healthy
+09:07:04.100  service redis: healthy
+09:07:04.600  == Checkout
+09:07:05.700  HEAD is now at 32c96f9 Accept whole-number floats from the mobile app (100.0 for 100)
+09:07:06.100  == Set up Python 3.12.8 · uv 0.5.11
+09:07:09.300  $ uv sync --project tally/py
+09:07:11.200  Installed 24 packages in 41ms
+09:07:11.500  == Test
+09:07:11.600  $ cd tally/py && uv run pytest
+.................F.......................                                [100%]
+=================================== FAILURES ===================================
+________________________ test_parse_amount_rejects[1.5] ________________________
+tests/test_money.py:9: in test_parse_amount_rejects
+    with pytest.raises(ApiError) as e:
+E   Failed: DID NOT RAISE <class 'tally.errors.ApiError'>
+=========================== short test summary info ============================
+FAILED tests/test_money.py::test_parse_amount_rejects[1.5] - Failed: DID NOT ...
+1 failed, 40 passed in 1.27s
+09:07:13.249  Error: Process completed with exit code 1.
+09:07:13.549  == Stop containers
+09:07:13.549  service postgres log (last lines):
+    2026-10-02 09:07:00.400 UTC [1] LOG:  starting PostgreSQL 16.6 (Debian 16.6-1.pgdg120+1) on x86_64-pc-linux-gnu
+    2026-10-02 09:07:03.300 UTC [1] LOG:  database system is ready to accept connections
+09:07:14.449  docker rm --force postgres redis

@@ -1,0 +1,75 @@
+tally CI · build #422 · main · d5b6d5d "Merge pull request from the previous change" (ci)
+runner ubuntu-24.04 · GitHub Actions 2.321.0 · job: test-ts
+
+04:21:00.000  == Initialize containers
+04:21:00.400  docker create postgres:16 (service postgres, -p 5433:5432)
+04:21:01.000  docker create redis:7 (service redis, -p 6380:6379)
+04:21:03.900  service postgres: healthy
+04:21:04.100  service redis: healthy
+04:21:04.600  == Checkout
+04:21:05.700  HEAD is now at d5b6d5d Merge pull request from the previous change
+04:21:06.100  == Set up Node 22.11.0
+04:21:08.900  $ npm ci --prefix tally/ts
+04:21:13.000  added 66 packages, and audited 67 packages in 4s
+04:21:13.300  == Test
+04:21:13.400  $ cd tally/ts && npm test
+✔ create account (268.506208ms)
+✔ create account needs a token (2.671167ms)
+✔ unknown currency rejected (2.482375ms)
+✔ users cannot give themselves an overdraft (1.953417ms)
+✔ transfer moves money (20.854625ms)
+✔ transfer rejects insufficient funds (5.933917ms)
+✔ transfer currency mismatch (9.112625ms)
+✔ transfer is idempotent (10.399709ms)
+✔ cannot read someone else's balance (1.577667ms)
+✔ refund (8.117167ms)
+✔ refund cannot exceed transfer (15.144209ms)
+✔ statement totals (9.854ms)
+✔ statement today (70.708333ms)
+✔ statement rejects backwards range (3.878917ms)
+✔ concurrent transfers cannot overdraw (180.90925ms)
+▶ parseAmount
+  ✔ rejects 0 (0.569833ms)
+  ✔ rejects -1 (0.057125ms)
+  ✔ rejects 1.5 (0.443917ms)
+  ✔ rejects "100" (0.049375ms)
+  ✔ rejects null (0.043958ms)
+  ✔ rejects true (0.04275ms)
+  ✔ rejects 1000000000001 (0.042583ms)
+  ✔ accepts 1 (0.063625ms)
+  ✔ accepts 250 (0.051333ms)
+  ✔ accepts 1000000000000 (0.075583ms)
+✔ parseAmount (2.158625ms)
+▶ formatAmount
+  ✔ 1234 USD -> 12.34 (0.124958ms)
+  ✔ 5 EUR -> 0.05 (0.040792ms)
+  ✔ -1234 GBP -> -12.34 (0.041375ms)
+  ✔ 1234 JPY -> 1234 (0.036ms)
+  ✔ 1234 KWD -> 1.234 (0.041084ms)
+  ✔ 7 KWD -> 0.007 (0.026875ms)
+  ✔ unknown currency (0.047667ms)
+✔ formatAmount (0.498083ms)
+✔ splitRefund even (0.382541ms)
+✔ createTransfer posts to ledger (1.572917ms)
+✔ insufficient funds (0.340791ms)
+✔ transfer sends webhook (0.1965ms)
+✔ cannot transfer from someone else's account (0.139209ms)
+✔ balance cache invalidated after transfer (0.21425ms)
+✔ nightly statements generated once (152.937083ms)
+2026-10-04T04:21:16.083Z WARNING tally.webhooks webhook 1 to http://127.0.0.1:62323/hooks failed (attempt 1), retrying: HTTP 500
+✔ failed webhook is retried later (14.647333ms)
+✔ background worker delivers webhooks (511.436083ms)
+ℹ tests 41
+ℹ suites 2
+ℹ pass 41
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 4493.95225
+04:21:18.065  Process completed with exit code 0.
+04:21:18.365  == Stop containers
+04:21:18.365  service postgres log (last lines):
+    2026-10-04 04:21:00.400 UTC [1] LOG:  starting PostgreSQL 16.6 (Debian 16.6-1.pgdg120+1) on x86_64-pc-linux-gnu
+    2026-10-04 04:21:03.300 UTC [1] LOG:  database system is ready to accept connections
+04:21:19.265  docker rm --force postgres redis

@@ -1,0 +1,215 @@
+diff --git b/src/access.ts b/src/access.ts
+new file mode 100644
+index 0000000..a5a0760
+--- /dev/null
++++ b/src/access.ts
+@@ -0,0 +1,22 @@
++// Who may do what to an account.
++//
++// Roles: "user" (their own accounts), "support" (read any account, change nothing),
++// "admin" (everything).
++
++import type { Principal } from "./auth.ts";
++import { forbidden } from "./errors.ts";
++
++export const READ_ANY = new Set(["admin", "support"]);
++export const WRITE_ANY = new Set(["admin"]);
++
++/** Balances and statements. */
++export function canRead(principal: Principal, account: { owner: string }): void {
++  if (READ_ANY.has(principal.role)) return;
++  if (account.owner !== principal.owner) throw forbidden();
++}
++
++/** Moving money out of the account: transfers from it, refunds paid by it. */
++export function canWrite(principal: Principal, account: { owner: string }): void {
++  if (READ_ANY.has(principal.role)) return;
++  if (account.owner !== principal.owner) throw forbidden();
++}
+diff --git a/src/app.ts b/src/app.ts
+index 3c6055e..1c6e360 100644
+--- a/src/app.ts
++++ b/src/app.ts
+@@ -4,8 +4,9 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest }
+ import { Redis } from "ioredis";
+ import type pg from "pg";
+ 
++import * as access from "./access.ts";
+ import * as accounts from "./accounts.ts";
+-import { Directory, requireOwner, type Principal } from "./auth.ts";
++import { Directory, type Principal } from "./auth.ts";
+ import { BalanceCache, RateLimiter } from "./cache.ts";
+ import * as clock from "./clock.ts";
+ import * as config from "./config.ts";
+@@ -103,7 +104,7 @@ export async function createApp(settings: config.Settings = config.load()): Prom
+     const who = await principal(request);
+     const accountId = request.params.id;
+     const account = await accounts.getAccount(pool, accountId);
+-    requireOwner(who, account);
++    access.canRead(who, account);
+     let balance = await cache.get(accountId);
+     if (balance === null) {
+       balance = await ledger.balance(pool, accountId);
+@@ -125,7 +126,6 @@ export async function createApp(settings: config.Settings = config.load()): Prom
+     }
+     if (start > end) throw badRequest("invalid_range", "from must not be after to");
+     const account = await accounts.getAccount(pool, request.params.id);
+-    requireOwner(who, account);
+     return buildStatement(pool, account, start, end);
+   });
+ 
+diff --git a/src/auth.ts b/src/auth.ts
+index e22c1e4..271d4b4 100644
+--- a/src/auth.ts
++++ b/src/auth.ts
+@@ -1,4 +1,5 @@
+-// Bearer tokens. Each token maps to an owner and a role ("user" or "admin").
++// Bearer tokens. Each token maps to an owner and a role ("user", "support" or "admin").
++// What each role may do is in access.ts.
+ //
+ // The tokens file is JSON:
+ //     {"tokens": {"<token>": {"owner": "alice", "role": "user"}},
+@@ -6,7 +7,7 @@
+ 
+ import { readFileSync } from "node:fs";
+ 
+-import { ApiError, forbidden } from "./errors.ts";
++import { ApiError } from "./errors.ts";
+ 
+ export type Principal = { owner: string; role: string };
+ 
+@@ -35,9 +36,3 @@ export class Directory {
+     return principal;
+   }
+ }
+-
+-/** Admins can act on any account. Everyone else only on their own. */
+-export function requireOwner(principal: Principal, account: { owner: string }): void {
+-  if (isAdmin(principal)) return;
+-  if (account.owner !== principal.owner) throw forbidden();
+-}
+diff --git a/src/refunds.ts b/src/refunds.ts
+index 22fc2ac..24bdfcb 100644
+--- a/src/refunds.ts
++++ b/src/refunds.ts
+@@ -1,6 +1,7 @@
+ // Refunds: the payee of a transfer sends some or all of it back.
+ 
+-import { requireOwner, type Directory, type Principal } from "./auth.ts";
++import { canWrite } from "./access.ts";
++import type { Directory, Principal } from "./auth.ts";
+ import type { Queryable } from "./db.ts";
+ import { badRequest, notFound, unprocessable } from "./errors.ts";
+ import { ledger } from "./ledger.ts";
+@@ -23,7 +24,7 @@ export async function createRefund(conn: Queryable, principal: Principal, payloa
+   const accounts = await ledger.lockAccounts(conn, original.from_account, original.to_account);
+   const payee = accounts[original.to_account];
+   const payer = accounts[original.from_account];
+-  requireOwner(principal, payee);
++  canWrite(principal, payee);
+ 
+   const already = Number(
+     (await conn.query("SELECT COALESCE(SUM(amount), 0) AS total FROM transfers WHERE refund_of = $1", [transferId])).rows[0].total,
+diff --git a/src/transfers.ts b/src/transfers.ts
+index 4e75a0f..901de8f 100644
+--- a/src/transfers.ts
++++ b/src/transfers.ts
+@@ -1,6 +1,7 @@
+ // Transfers between two accounts in the same currency.
+ 
+-import { requireOwner, type Directory, type Principal } from "./auth.ts";
++import { canWrite } from "./access.ts";
++import type { Directory, Principal } from "./auth.ts";
+ import type { Queryable } from "./db.ts";
+ import { badRequest, notFound, unprocessable } from "./errors.ts";
+ import { ledger } from "./ledger.ts";
+@@ -26,7 +27,7 @@ export async function createTransfer(conn: Queryable, principal: Principal, payl
+   const source = accounts[fromId];
+   const dest = accounts[toId];
+   if (!source) throw notFound("account_not_found", `no account ${fromId}`);
+-  requireOwner(principal, source);
++  canWrite(principal, source);
+   if (!dest) throw notFound("account_not_found", `no account ${toId}`);
+   const currency = "currency" in payload ? payload.currency : source.currency;
+   if (source.currency !== dest.currency || currency !== source.currency) {
+diff --git a/src/webhooks.ts b/src/webhooks.ts
+index 74d1459..7edd457 100644
+--- a/src/webhooks.ts
++++ b/src/webhooks.ts
+@@ -10,6 +10,18 @@ import { logger } from "./log.ts";
+ 
+ const log = logger("tally.webhooks");
+ 
++/** The receiver answered, but not with a 2xx. */
++class HttpStatusError extends Error {
++  status: number;
++  body: string;
++
++  constructor(status: number, body: string) {
++    super(`HTTP ${status}`);
++    this.status = status;
++    this.body = body;
++  }
++}
++
+ export const MAX_ATTEMPTS = 5;
+ export const BASE_DELAY_SECONDS = 10;
+ 
+@@ -50,10 +62,15 @@ async function deliverDue(pool: pg.Pool, now: Date, timeout: number, limit = 50)
+         body: JSON.stringify(d.payload),
+         signal: AbortSignal.timeout(timeout * 1000),
+       });
+-      await r.arrayBuffer();
+-      if (r.status >= 300) error = `HTTP ${r.status}`;
++      const text = await r.text();
++      if (r.status >= 300) throw new HttpStatusError(r.status, text);
+     } catch (e: any) {
+-      error = `${e?.name ?? "Error"}: ${e?.cause?.message ?? e?.message ?? e}`;
++      if (e instanceof HttpStatusError) {
++        // Receivers often explain what they didn't like; keep it for support tickets.
++        error = `HTTP ${e.status}: ${e.body.slice(0, 200)}`;
++      } else {
++        log.debug(`webhook ${d.id}: ${e}`);
++      }
+     }
+     if (error === null) {
+       await pool.query(
+diff --git a/tests/helpers.ts b/tests/helpers.ts
+index 661281f..d8084ce 100644
+--- a/tests/helpers.ts
++++ b/tests/helpers.ts
+@@ -26,6 +26,7 @@ export const TOKENS = {
+   "alice-token": { owner: "alice", role: "user" },
+   "bob-token": { owner: "bob", role: "user" },
+   "hooked-token": { owner: "hooked", role: "user" },
++  "support-token": { owner: "helpdesk", role: "support" },
+   "admin-token": { owner: "ops", role: "admin" },
+ };
+ 
+diff --git b/tests/supportRole.test.ts b/tests/supportRole.test.ts
+new file mode 100644
+index 0000000..32ed81f
+--- /dev/null
++++ b/tests/supportRole.test.ts
+@@ -0,0 +1,21 @@
++// The support role reads any account and changes nothing.
++
++import { it } from "node:test";
++import assert from "node:assert/strict";
++
++import { useTally } from "./helpers.ts";
++
++const t = useTally();
++
++it("support reads any balance", async () => {
++  const a = await t.makeAccount("alice-token");
++  await t.fund(a, 100);
++  const r = await t.request("GET", `/accounts/${a}/balance`, { token: "support-token" });
++  assert.equal(r.status, 200);
++  assert.equal(r.body.balance, 100);
++});
++
++it("support cannot open accounts for others", async () => {
++  const r = await t.request("POST", "/accounts", { token: "support-token", json: { currency: "USD", display_name: "x", owner: "alice" } });
++  assert.equal(r.status, 403);
++});

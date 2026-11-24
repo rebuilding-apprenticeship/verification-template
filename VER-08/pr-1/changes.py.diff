@@ -1,0 +1,196 @@
+diff --git b/migrations/002_account_timezone.sql b/migrations/002_account_timezone.sql
+new file mode 100644
+index 0000000..f601ad1
+--- /dev/null
++++ b/migrations/002_account_timezone.sql
+@@ -0,0 +1,2 @@
++-- Each account's statements follow its owner's local day (IANA zone name, e.g. Europe/London).
++ALTER TABLE accounts ADD COLUMN timezone text NOT NULL DEFAULT 'UTC';
+diff --git a/tally/accounts.py b/tally/accounts.py
+index 60db20e..7f50807 100644
+--- a/tally/accounts.py
++++ b/tally/accounts.py
+@@ -5,6 +5,7 @@ from __future__ import annotations
+ import unicodedata
+ from datetime import datetime
+ from typing import Any
++from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+ 
+ from . import clock, ledger
+ from .auth import Principal
+@@ -24,12 +25,26 @@ def normalize_display_name(value: Any) -> str:
+     return name
+ 
+ 
++def parse_timezone(value: Any) -> str:
++    """An IANA time zone name such as Europe/London. Defaults to UTC."""
++    if value is None:
++        return "UTC"
++    if not isinstance(value, str) or not value:
++        raise bad_request("invalid_timezone", "timezone must be an IANA zone name such as Europe/London")
++    try:
++        ZoneInfo(value)
++    except (ZoneInfoNotFoundError, ValueError):
++        raise bad_request("invalid_timezone", f"unknown time zone {value!r}") from None
++    return value
++
++
+ def create_account(conn, principal: Principal, payload: dict, now: datetime) -> dict:
+     currency = payload.get("currency")
+     if not isinstance(currency, str):
+         raise bad_request("invalid_currency", "currency is required")
+     minor_units(currency)
+     name = normalize_display_name(payload.get("display_name"))
++    zone = parse_timezone(payload.get("timezone"))
+ 
+     owner = payload.get("owner", principal.owner)
+     overdraft = payload.get("overdraft_limit", 0)
+@@ -41,9 +56,9 @@ def create_account(conn, principal: Principal, payload: dict, now: datetime) ->
+         raise bad_request("invalid_owner", "owner must be a non-empty string")
+ 
+     row = conn.execute(
+-        "INSERT INTO accounts (id, owner, currency, display_name, overdraft_limit, created_at) "
+-        "VALUES (%s, %s, %s, %s, %s, %s) RETURNING *",
+-        (ledger.new_id("acc"), owner, currency, name, overdraft, now),
++        "INSERT INTO accounts (id, owner, currency, display_name, overdraft_limit, timezone, created_at) "
++        "VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING *",
++        (ledger.new_id("acc"), owner, currency, name, overdraft, zone, now),
+     ).fetchone()
+     return to_json(row)
+ 
+@@ -62,5 +77,6 @@ def to_json(row: dict) -> dict:
+         "currency": row["currency"],
+         "display_name": row["display_name"],
+         "overdraft_limit": row["overdraft_limit"],
++        "timezone": row["timezone"],
+         "created_at": clock.iso(row["created_at"]),
+     }
+diff --git a/tally/worker.py b/tally/worker.py
+index 505ea60..61b7f2c 100644
+--- a/tally/worker.py
++++ b/tally/worker.py
+@@ -1,4 +1,4 @@
+-"""The background worker: nightly statements and webhook delivery.
++"""The background worker: nightly statements (in each account's time zone) and webhook delivery.
+ 
+ `python -m tally worker` loops forever; `python -m tally worker --once [--now <instant>]` does one
+ pass and prints what it did, which is how tests drive it.
+@@ -9,7 +9,8 @@ from __future__ import annotations
+ import json
+ import logging
+ import time
+-from datetime import datetime, timedelta, timezone
++from datetime import datetime, time as clock_time, timedelta, timezone
++from zoneinfo import ZoneInfo
+ 
+ from psycopg.types.json import Jsonb
+ 
+@@ -19,24 +20,28 @@ from .statements import build_statement
+ log = logging.getLogger("tally.worker")
+ 
+ 
+-def statement_period(now: datetime) -> tuple[datetime, datetime]:
+-    """The previous whole UTC day."""
+-    end = now.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
++def statement_period(now: datetime, zone: str = "UTC") -> tuple[datetime, datetime]:
++    """The previous whole day in the account's time zone, as UTC instants."""
++    tz = ZoneInfo(zone)
++    today = now.astimezone(tz).date()
++    end = datetime.combine(today, clock_time(0), tzinfo=tz).astimezone(timezone.utc)
+     return end - timedelta(days=1), end
+ 
+ 
+ def generate_statements(pool, now: datetime) -> int:
+-    start, end = statement_period(now)
++    """One statement per account for its previous local day, once."""
+     made = 0
+     with pool.connection() as conn:
+-        accounts = conn.execute(
+-            "SELECT a.* FROM accounts a WHERE a.created_at < %s AND NOT EXISTS "
+-            "(SELECT 1 FROM statements s WHERE s.account_id = a.id AND s.period_start = %s) ORDER BY a.id",
+-            (end, start),
+-        ).fetchall()
++        accounts = conn.execute("SELECT a.* FROM accounts a ORDER BY a.id").fetchall()
+     for account in accounts:
++        start, end = statement_period(now, account["timezone"])
++        if account["created_at"] >= end:
++            continue
+         with pool.connection() as conn:
++            if conn.execute("SELECT 1 FROM statements WHERE account_id = %s AND period_start = %s", (account["id"], start)).fetchone():
++                continue
+             body = build_statement(conn, account, start, end)
++            body["timezone"] = account["timezone"]
+             row = conn.execute(
+                 "INSERT INTO statements (account_id, period_start, period_end, body, generated_at) "
+                 "VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING account_id",
+diff --git b/tests/test_statement_timezone.py b/tests/test_statement_timezone.py
+new file mode 100644
+index 0000000..066fe7c
+--- /dev/null
++++ b/tests/test_statement_timezone.py
+@@ -0,0 +1,65 @@
++"""Statements follow the account's own day (PR: daily statements in the customer's time zone)."""
++
++from datetime import datetime, timezone
++
++from tally import db as tally_db, worker
++from tests.conftest import auth
++
++
++def at(text: str) -> datetime:
++    return datetime.fromisoformat(text).astimezone(timezone.utc)
++
++
++def backdate(db, account_id: str, when: datetime) -> None:
++    """Move an account and all its entries to `when`, so the worker can be run for that day."""
++    db.execute("UPDATE accounts SET created_at = %s WHERE id = %s", (when, account_id))
++    db.execute("UPDATE ledger_entries SET created_at = %s WHERE account_id = %s", (when, account_id))
++
++
++def run_worker(settings, now: datetime) -> None:
++    pool = tally_db.make_pool(settings.database_url, max_size=2)
++    try:
++        worker.run_once(pool, settings, now)
++    finally:
++        pool.close()
++
++
++def test_account_keeps_its_timezone(client):
++    r = client.post("/accounts", headers=auth("alice-token"),
++                    json={"currency": "USD", "display_name": "NY", "timezone": "America/New_York"})
++    assert r.status_code == 201
++    assert r.json()["timezone"] == "America/New_York"
++
++
++def test_timezone_defaults_to_utc(client):
++    r = client.post("/accounts", headers=auth("alice-token"), json={"currency": "USD", "display_name": "x"})
++    assert r.json()["timezone"] == "UTC"
++
++
++def test_unknown_timezone_rejected(client):
++    r = client.post("/accounts", headers=auth("alice-token"),
++                    json={"currency": "USD", "display_name": "x", "timezone": "Mars/Olympus_Mons"})
++    assert r.status_code == 400
++    assert r.json()["error"]["code"] == "invalid_timezone"
++
++
++def test_statement_covers_the_local_day(settings, make_account, fund, db):
++    a = make_account("alice-token", timezone="America/New_York")
++    fund(a, 250)
++    backdate(db, a, at("2026-06-10T03:00:00Z"))  # 23:00 on 9 June in New York
++    run_worker(settings, at("2026-06-10T15:00:00Z"))
++    rows = db.execute("SELECT period_start, period_end, body FROM statements WHERE account_id = %s", (a,)).fetchall()
++    assert len(rows) == 1
++    assert rows[0]["period_start"] == at("2026-06-09T04:00:00Z")
++    assert rows[0]["period_end"] == at("2026-06-10T04:00:00Z")
++    assert rows[0]["body"]["closing_balance"] == 250
++    assert rows[0]["body"]["timezone"] == "America/New_York"
++
++
++def test_utc_accounts_unchanged(settings, make_account, fund, db):
++    a = make_account("alice-token")
++    fund(a, 100)
++    backdate(db, a, at("2026-06-09T12:00:00Z"))
++    run_worker(settings, at("2026-06-10T01:00:00Z"))
++    row = db.execute("SELECT period_start FROM statements WHERE account_id = %s", (a,)).fetchone()
++    assert row["period_start"] == at("2026-06-09T00:00:00Z")

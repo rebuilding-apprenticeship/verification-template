@@ -1,0 +1,201 @@
+diff --git b/migrations/002_account_timezone.sql b/migrations/002_account_timezone.sql
+new file mode 100644
+index 0000000..f601ad1
+--- /dev/null
++++ b/migrations/002_account_timezone.sql
+@@ -0,0 +1,2 @@
++-- Each account's statements follow its owner's local day (IANA zone name, e.g. Europe/London).
++ALTER TABLE accounts ADD COLUMN timezone text NOT NULL DEFAULT 'UTC';
+diff --git a/src/accounts.ts b/src/accounts.ts
+index 3f55d59..fc46aaa 100644
+--- a/src/accounts.ts
++++ b/src/accounts.ts
+@@ -20,11 +20,26 @@ export function normalizeDisplayName(value: unknown): string {
+   return name;
+ }
+ 
++/** An IANA time zone name such as Europe/London. Defaults to UTC. */
++export function parseTimezone(value: unknown): string {
++  if (value === undefined || value === null) return "UTC";
++  if (typeof value !== "string" || !value) {
++    throw badRequest("invalid_timezone", "timezone must be an IANA zone name such as Europe/London");
++  }
++  try {
++    new Intl.DateTimeFormat("en-US", { timeZone: value });
++  } catch {
++    throw badRequest("invalid_timezone", `unknown time zone '${value}'`);
++  }
++  return value;
++}
++
+ export async function createAccount(conn: Queryable, principal: Principal, payload: any, now: Date) {
+   const currency = payload.currency;
+   if (typeof currency !== "string") throw badRequest("invalid_currency", "currency is required");
+   minorUnits(currency);
+   const name = normalizeDisplayName(payload.display_name);
++  const zone = parseTimezone(payload.timezone);
+ 
+   const owner = "owner" in payload ? payload.owner : principal.owner;
+   const overdraft = "overdraft_limit" in payload ? payload.overdraft_limit : 0;
+@@ -37,9 +52,9 @@ export async function createAccount(conn: Queryable, principal: Principal, paylo
+   if (typeof owner !== "string" || !owner) throw badRequest("invalid_owner", "owner must be a non-empty string");
+ 
+   const { rows } = await conn.query(
+-    "INSERT INTO accounts (id, owner, currency, display_name, overdraft_limit, created_at) " +
+-      "VALUES ($1, $2, $3, $4, $5, $6) RETURNING *",
+-    [ledger.newId("acc"), owner, currency, name, overdraft, now],
++    "INSERT INTO accounts (id, owner, currency, display_name, overdraft_limit, timezone, created_at) " +
++      "VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *",
++    [ledger.newId("acc"), owner, currency, name, overdraft, zone, now],
+   );
+   return toJson(rows[0]);
+ }
+@@ -57,6 +72,7 @@ export function toJson(row: any) {
+     currency: row.currency,
+     display_name: row.display_name,
+     overdraft_limit: row.overdraft_limit,
++    timezone: row.timezone,
+     created_at: clock.iso(row.created_at),
+   };
+ }
+diff --git a/src/worker.ts b/src/worker.ts
+index 2dc7c77..fcb527a 100644
+--- a/src/worker.ts
++++ b/src/worker.ts
+@@ -1,4 +1,4 @@
+-// The background worker: nightly statements and webhook delivery.
++// The background worker: nightly statements (in each account's time zone) and webhook delivery.
+ //
+ // `main.ts worker` loops forever; `main.ts worker --once [--now <instant>]` does one
+ // pass and prints what it did, which is how tests drive it.
+@@ -13,22 +13,50 @@ import { webhooks } from "./webhooks.ts";
+ 
+ const log = logger("tally.worker");
+ 
+-/** The previous whole UTC day. */
+-export function statementPeriod(now: Date): [Date, Date] {
+-  const end = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
++/** The calendar date (YYYY-MM-DD) of an instant in a time zone. */
++export function localDate(t: Date, zone: string): string {
++  return new Intl.DateTimeFormat("en-CA", { timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit" }).format(t);
++}
++
++/** Minutes the zone is ahead of UTC at instant t. */
++function offsetMinutes(t: Date, zone: string): number {
++  const parts = Object.fromEntries(
++    new Intl.DateTimeFormat("en-US", {
++      timeZone: zone, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit",
++      hour: "2-digit", minute: "2-digit", second: "2-digit",
++    }).formatToParts(t).map((p) => [p.type, p.value]),
++  );
++  const asUtc = Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour, +parts.minute, +parts.second);
++  return Math.round((asUtc - Math.floor(t.getTime() / 1000) * 1000) / 60_000);
++}
++
++/** The instant local midnight starts on `date` (YYYY-MM-DD) in the zone. */
++export function zonedMidnight(date: string, zone: string): Date {
++  const naive = Date.parse(`${date}T00:00:00Z`);
++  let guess = naive - offsetMinutes(new Date(naive), zone) * 60_000;
++  guess = naive - offsetMinutes(new Date(guess), zone) * 60_000;
++  return new Date(guess);
++}
++
++
++/** The previous whole day in the account's time zone, as UTC instants. */
++export function statementPeriod(now: Date, zone = "UTC"): [Date, Date] {
++  const today = localDate(now, zone);
++  const end = zonedMidnight(today, zone);
+   return [new Date(end.getTime() - 86_400_000), end];
+ }
+ 
++/** One statement per account for its previous local day, once. */
+ export async function generateStatements(pool: pg.Pool, now: Date): Promise<number> {
+-  const [start, end] = statementPeriod(now);
+   let made = 0;
+-  const { rows: accounts } = await pool.query(
+-    "SELECT a.* FROM accounts a WHERE a.created_at < $1 AND NOT EXISTS " +
+-      "(SELECT 1 FROM statements s WHERE s.account_id = a.id AND s.period_start = $2) ORDER BY a.id",
+-    [end, start],
+-  );
++  const { rows: accounts } = await pool.query("SELECT a.* FROM accounts a ORDER BY a.id");
+   for (const account of accounts) {
+-    const body = await buildStatement(pool, account, start, end);
++    const [start, end] = statementPeriod(now, account.timezone);
++    if (account.created_at >= end) continue;
++    const exists = await pool.query("SELECT 1 FROM statements WHERE account_id = $1 AND period_start = $2", [account.id, start]);
++    if (exists.rows.length) continue;
++    const body: Record<string, unknown> = await buildStatement(pool, account, start, end);
++    body.timezone = account.timezone;
+     const { rows } = await pool.query(
+       "INSERT INTO statements (account_id, period_start, period_end, body, generated_at) " +
+         "VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING RETURNING account_id",
+diff --git b/tests/statementTimezone.test.ts b/tests/statementTimezone.test.ts
+new file mode 100644
+index 0000000..99bc36d
+--- /dev/null
++++ b/tests/statementTimezone.test.ts
+@@ -0,0 +1,64 @@
++// Statements follow the account's own day (PR: daily statements in the customer's time zone).
++
++import { it } from "node:test";
++import assert from "node:assert/strict";
++
++import { makePool } from "../src/db.ts";
++import { runOnce } from "../src/worker.ts";
++import { useTally } from "./helpers.ts";
++
++const t = useTally();
++
++/** Move an account and all its entries to `when`, so the worker can be run for that day. */
++async function backdate(accountId: string, when: string) {
++  await t.db.query("UPDATE accounts SET created_at = $1 WHERE id = $2", [when, accountId]);
++  await t.db.query("UPDATE ledger_entries SET created_at = $1 WHERE account_id = $2", [when, accountId]);
++}
++
++async function runWorker(now: string) {
++  const pool = makePool(t.settings.databaseUrl, 2);
++  try {
++    await runOnce(pool, t.settings, new Date(now));
++  } finally {
++    await pool.end();
++  }
++}
++
++it("account keeps its timezone", async () => {
++  const r = await t.request("POST", "/accounts", { token: "alice-token", json: { currency: "USD", display_name: "NY", timezone: "America/New_York" } });
++  assert.equal(r.status, 201);
++  assert.equal(r.body.timezone, "America/New_York");
++});
++
++it("timezone defaults to UTC", async () => {
++  const r = await t.request("POST", "/accounts", { token: "alice-token", json: { currency: "USD", display_name: "x" } });
++  assert.equal(r.body.timezone, "UTC");
++});
++
++it("unknown timezone rejected", async () => {
++  const r = await t.request("POST", "/accounts", { token: "alice-token", json: { currency: "USD", display_name: "x", timezone: "Mars/Olympus_Mons" } });
++  assert.equal(r.status, 400);
++  assert.equal(r.body.error.code, "invalid_timezone");
++});
++
++it("statement covers the local day", async () => {
++  const a = await t.makeAccount("alice-token", "USD", "NY", { timezone: "America/New_York" });
++  await t.fund(a, 250);
++  await backdate(a, "2026-06-10T03:00:00Z"); // 23:00 on 9 June in New York
++  await runWorker("2026-06-10T15:00:00Z");
++  const { rows } = await t.db.query("SELECT period_start, period_end, body FROM statements WHERE account_id = $1", [a]);
++  assert.equal(rows.length, 1);
++  assert.equal(rows[0].period_start.toISOString(), "2026-06-09T04:00:00.000Z");
++  assert.equal(rows[0].period_end.toISOString(), "2026-06-10T04:00:00.000Z");
++  assert.equal(rows[0].body.closing_balance, 250);
++  assert.equal(rows[0].body.timezone, "America/New_York");
++});
++
++it("UTC accounts unchanged", async () => {
++  const a = await t.makeAccount("alice-token");
++  await t.fund(a, 100);
++  await backdate(a, "2026-06-09T12:00:00Z");
++  await runWorker("2026-06-10T01:00:00Z");
++  const { rows } = await t.db.query("SELECT period_start FROM statements WHERE account_id = $1", [a]);
++  assert.equal(rows[0].period_start.toISOString(), "2026-06-09T00:00:00.000Z");
++});

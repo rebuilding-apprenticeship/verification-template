@@ -1,0 +1,35 @@
+{
+  "build": 412,
+  "branch": "feature/mobile-amounts",
+  "commit": {
+    "sha": "32c96f9",
+    "message": "Accept whole-number floats from the mobile app (100.0 for 100)",
+    "author": "priya-n"
+  },
+  "previous_green": {
+    "build": 409,
+    "branch": "main"
+  },
+  "runner": {
+    "image": "ubuntu-24.04",
+    "runner": "GitHub Actions 2.321.0",
+    "python": "3.12.8",
+    "node": "22.11.0",
+    "uv": "0.5.11",
+    "postgres": "16.6",
+    "redis": "7.4.1"
+  },
+  "services": {
+    "postgres": {
+      "image": "postgres:16",
+      "port": 5433,
+      "health_check": "pg_isready, every 2 s"
+    },
+    "redis": {
+      "image": "redis:7",
+      "port": 6380,
+      "health_check": "redis-cli ping, every 2 s"
+    }
+  },
+  "concurrent_jobs_on_runner": 1
+}

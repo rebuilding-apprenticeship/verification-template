@@ -1,0 +1,7 @@
+VER-08/VARIANT
+VER-08/pr-1/plan.md
+VER-08/pr-1/findings.yml
+VER-08/pr-2/plan.md
+VER-08/pr-2/findings.yml
+VER-08/pr-3/plan.md
+VER-08/pr-3/findings.yml

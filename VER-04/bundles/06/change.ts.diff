@@ -1,0 +1,147 @@
+diff --git a/src/webhooks.ts b/src/webhooks.ts
+index 74d1459..a8e2c6f 100644
+--- a/src/webhooks.ts
++++ b/src/webhooks.ts
+@@ -12,6 +12,7 @@ const log = logger("tally.webhooks");
+ 
+ export const MAX_ATTEMPTS = 5;
+ export const BASE_DELAY_SECONDS = 10;
++export const PARALLEL = 4; // deliveries in flight at once
+ 
+ async function enqueue(conn: Queryable, directory: Directory, owners: Set<string>, eventType: string, data: object, now: Date): Promise<number> {
+   let count = 0;
+@@ -33,7 +34,7 @@ function backoff(attempts: number): number {
+   return BASE_DELAY_SECONDS * 2 ** (attempts - 1) * 1000;
+ }
+ 
+-/** Try every pending delivery that is due. Returns counts of what happened. */
++/** Try every pending delivery that is due, four at a time. Returns counts of what happened. */
+ async function deliverDue(pool: pg.Pool, now: Date, timeout: number, limit = 50) {
+   const counts = { delivered: 0, retried: 0, failed: 0 };
+   const { rows: due } = await pool.query(
+@@ -41,47 +42,60 @@ async function deliverDue(pool: pg.Pool, now: Date, timeout: number, limit = 50)
+       "WHERE status = 'pending' AND next_attempt_at <= $1 ORDER BY id LIMIT $2",
+     [now, limit],
+   );
+-  for (const d of due) {
+-    let error: string | null = null;
+-    try {
+-      const r = await fetch(d.url, {
+-        method: "POST",
+-        headers: { "content-type": "application/json", "X-Tally-Event": d.event_type, "X-Tally-Delivery": String(d.id) },
+-        body: JSON.stringify(d.payload),
+-        signal: AbortSignal.timeout(timeout * 1000),
+-      });
+-      await r.arrayBuffer();
+-      if (r.status >= 300) error = `HTTP ${r.status}`;
+-    } catch (e: any) {
+-      error = `${e?.name ?? "Error"}: ${e?.cause?.message ?? e?.message ?? e}`;
++  // PARALLEL lanes, each taking the next delivery off the list until it is empty.
++  let next = 0;
++  const lane = async () => {
++    while (next < due.length) {
++      const d = due[next++];
++      const outcome = await deliver(pool, d, now, timeout);
++      if (outcome) counts[outcome] += 1;
+     }
+-    if (error === null) {
+-      await pool.query(
+-        "UPDATE webhook_deliveries SET status = 'delivered', attempts = attempts + 1, delivered_at = $1, last_error = NULL WHERE id = $2",
+-        [clock.now(), d.id],
+-      );
+-      counts.delivered += 1;
+-      continue;
+-    }
+-    const attempts = d.attempts + 1;
+-    if (attempts >= MAX_ATTEMPTS) {
+-      await pool.query(
+-        "UPDATE webhook_deliveries SET status = 'failed', attempts = $1, last_error = $2 WHERE id = $3",
+-        [attempts, error, d.id],
+-      );
+-      counts.failed += 1;
+-      log.error(`webhook ${d.id} to ${d.url} failed for good after ${attempts} attempts: ${error}`);
+-    } else {
+-      await pool.query(
+-        "UPDATE webhook_deliveries SET attempts = $1, last_error = $2, next_attempt_at = $3 WHERE id = $4",
+-        [attempts, error, new Date(now.getTime() + backoff(attempts)), d.id],
+-      );
+-      counts.retried += 1;
+-      log.warning(`webhook ${d.id} to ${d.url} failed (attempt ${attempts}), retrying: ${error}`);
+-    }
+-  }
++  };
++  await Promise.all(Array.from({ length: Math.min(PARALLEL, due.length) }, lane));
+   return counts;
+ }
+ 
++/** One delivery attempt, recorded. Returns "delivered", "retried" or "failed" (null: already handled). */
++async function deliver(pool: pg.Pool, d: any, now: Date, timeout: number): Promise<"delivered" | "retried" | "failed" | null> {
++  // Another worker may have sent it since we listed it.
++  const { rows: current } = await pool.query("SELECT status FROM webhook_deliveries WHERE id = $1", [d.id]);
++  if (current[0]?.status !== "pending") return null;
++  let error: string | null = null;
++  try {
++    const r = await fetch(d.url, {
++      method: "POST",
++      headers: { "content-type": "application/json", "X-Tally-Event": d.event_type, "X-Tally-Delivery": String(d.id) },
++      body: JSON.stringify(d.payload),
++      signal: AbortSignal.timeout(timeout * 1000),
++    });
++    await r.arrayBuffer();
++    if (r.status >= 300) error = `HTTP ${r.status}`;
++  } catch (e: any) {
++    error = `${e?.name ?? "Error"}: ${e?.cause?.message ?? e?.message ?? e}`;
++  }
++  if (error === null) {
++    await pool.query(
++      "UPDATE webhook_deliveries SET status = 'delivered', attempts = attempts + 1, delivered_at = $1, last_error = NULL WHERE id = $2",
++      [clock.now(), d.id],
++    );
++    return "delivered";
++  }
++  const attempts = d.attempts + 1;
++  if (attempts >= MAX_ATTEMPTS) {
++    await pool.query(
++      "UPDATE webhook_deliveries SET status = 'failed', attempts = $1, last_error = $2 WHERE id = $3",
++      [attempts, error, d.id],
++    );
++    log.error(`webhook ${d.id} to ${d.url} failed for good after ${attempts} attempts: ${error}`);
++    return "failed";
++  }
++  await pool.query(
++    "UPDATE webhook_deliveries SET attempts = $1, last_error = $2, next_attempt_at = $3 WHERE id = $4",
++    [attempts, error, new Date(now.getTime() + backoff(attempts)), d.id],
++  );
++  log.warning(`webhook ${d.id} to ${d.url} failed (attempt ${attempts}), retrying: ${error}`);
++  return "retried";
++}
++
+ // Callers go through this object, so tests can stub one operation at a time.
+ export const webhooks = { enqueue, backoff, deliverDue };
+diff --git a/tests/worker.test.ts b/tests/worker.test.ts
+index 27ce829..9ea3cf5 100644
+--- a/tests/worker.test.ts
++++ b/tests/worker.test.ts
+@@ -52,6 +52,22 @@ it("failed webhook is retried later", async () => {
+   assert.equal(row.status, "delivered");
+ });
+ 
++it("parallel delivery delivers everything", async () => {
++  const a = await t.makeAccount("hooked-token");
++  const before = t.receiver.received.length;
++  for (const amount of [1, 2, 3, 4, 5, 6]) await t.fund(a, amount);
++  const pool = makePool(t.settings.databaseUrl, 4);
++  let summary;
++  try {
++    summary = await runOnce(pool, t.settings);
++  } finally {
++    await pool.end();
++  }
++  assert.ok(summary.delivered >= 6);
++  const amounts = t.receiver.received.slice(before).map((r) => r.body.data.amount);
++  assert.deepEqual(amounts, [1, 2, 3, 4, 5, 6]);
++});
++
+ it("background worker delivers webhooks", async () => {
+   const pool = makePool(t.settings.databaseUrl, 2);
+   let stopped = false;

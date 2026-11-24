@@ -1,0 +1,9 @@
+{
+  "name": "ver05-properties",
+  "private": true,
+  "type": "module",
+  "description": "VER-05: fast-check for the TypeScript property tests",
+  "devDependencies": {
+    "fast-check": "3.23.2"
+  }
+}

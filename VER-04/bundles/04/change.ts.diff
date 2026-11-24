@@ -1,0 +1,12 @@
+diff --git a/tests/helpers.ts b/tests/helpers.ts
+index 77d46e3..3bb1d11 100644
+--- a/tests/helpers.ts
++++ b/tests/helpers.ts
+@@ -86,6 +86,7 @@ export function useTally(): Tally {
+     writeFileSync(tokens, JSON.stringify({ tokens: TOKENS, webhooks: { hooked: hook } }));
+     Object.assign(process.env, {
+       DATABASE_URL: urlFor(name), REDIS_URL: REDIS, TALLY_REDIS_PREFIX: prefix, TALLY_TOKENS_FILE: tokens,
++      TALLY_BALANCE_TTL_SECONDS: "0",
+     });
+     t.settings = config.load();
+     app = await createApp(t.settings);

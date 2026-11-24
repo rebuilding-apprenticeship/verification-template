@@ -1,0 +1,185 @@
+diff --git b/migrations/002_account_balance.sql b/migrations/002_account_balance.sql
+new file mode 100644
+index 0000000..2e0cc7c
+--- /dev/null
++++ b/migrations/002_account_balance.sql
+@@ -0,0 +1,4 @@
++-- Keep each account's balance on the account row, so reading it is one indexed lookup instead
++-- of a SUM over the account's whole history. Backfilled from the ledger.
++ALTER TABLE accounts ADD COLUMN balance bigint NOT NULL DEFAULT 0;
++UPDATE accounts a SET balance = COALESCE((SELECT SUM(e.amount) FROM ledger_entries e WHERE e.account_id = a.id), 0);
+diff --git a/src/app.ts b/src/app.ts
+index 3c6055e..ecd9a0f 100644
+--- a/src/app.ts
++++ b/src/app.ts
+@@ -104,12 +104,9 @@ export async function createApp(settings: config.Settings = config.load()): Prom
+     const accountId = request.params.id;
+     const account = await accounts.getAccount(pool, accountId);
+     requireOwner(who, account);
+-    let balance = await cache.get(accountId);
+-    if (balance === null) {
+-      balance = await ledger.balance(pool, accountId);
+-      await cache.put(accountId, balance);
+-    }
+-    return { account_id: accountId, currency: account.currency, balance, as_of: clock.iso(clock.now()) };
++    // The balance lives on the account row (kept up to date by ledger.post), so it is one indexed
++    // read: no SUM over the history, and no cache to go stale.
++    return { account_id: accountId, currency: account.currency, balance: Number(account.balance), as_of: clock.iso(clock.now()) };
+   });
+ 
+   app.get<{ Params: { id: string }; Querystring: Record<string, string> }>("/accounts/:id/statement", async (request) => {
+diff --git a/src/ledger.ts b/src/ledger.ts
+index d7ec10c..7cbfc46 100644
+--- a/src/ledger.ts
++++ b/src/ledger.ts
+@@ -20,15 +20,23 @@ function newId(prefix: string): string {
+   return `${prefix}_${randomBytes(8).toString("hex")}`;
+ }
+ 
+-/** Lock the account rows, always in id order so two transfers can't deadlock. */
+-async function lockAccounts(conn: Queryable, ...accountIds: string[]): Promise<Record<string, any>> {
++/**
++ * Lock the account rows, always in id order so two transfers can't deadlock. Rows listed in
++ * `readOnly` are read as well, without a lock.
++ */
++async function lockAccounts(conn: Queryable, accountIds: string[], readOnly: string[] = []): Promise<Record<string, any>> {
+   const { rows } = await conn.query(
+-    "SELECT id, owner, currency, overdraft_limit FROM accounts WHERE id = ANY($1) ORDER BY id FOR UPDATE",
++    "SELECT id, owner, currency, overdraft_limit, balance FROM accounts WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+     [[...new Set(accountIds)].sort()],
+   );
++  const others = [...new Set(readOnly)].filter((id) => !accountIds.includes(id)).sort();
++  if (others.length) {
++    rows.push(...(await conn.query("SELECT id, owner, currency, overdraft_limit, balance FROM accounts WHERE id = ANY($1)", [others])).rows);
++  }
+   return Object.fromEntries(rows.map((r) => [r.id, r]));
+ }
+ 
++/** The balance from the ledger itself (the sum of the account's entries). */
+ async function balance(conn: Queryable, accountId: string): Promise<number> {
+   const { rows } = await conn.query(
+     "SELECT COALESCE(SUM(amount), 0) AS balance FROM ledger_entries WHERE account_id = $1",
+@@ -47,8 +55,11 @@ type Posting = {
+   now: Date;
+   reference?: string | null;
+   refundOf?: string | null;
++  /** The rows as read by lockAccounts in this transaction. */
++  accounts: Record<string, any>;
+ };
+ 
++/** Write the transfer, its two entries, and both accounts' new balances. */
+ async function post(conn: Queryable, p: Posting): Promise<Transfer> {
+   const transferId = newId(p.kind === "transfer" ? "tr" : "rf");
+   const reference = p.reference ?? null;
+@@ -61,6 +72,9 @@ async function post(conn: Queryable, p: Posting): Promise<Transfer> {
+     "INSERT INTO ledger_entries (transfer_id, account_id, amount, created_at) VALUES ($1, $2, $3, $4), ($5, $6, $7, $8)",
+     [transferId, p.fromAccount, -p.amount, p.now, transferId, p.toAccount, p.amount, p.now],
+   );
++  for (const [accountId, delta] of [[p.fromAccount, -p.amount], [p.toAccount, p.amount]] as const) {
++    await conn.query("UPDATE accounts SET balance = $1 WHERE id = $2", [Number(p.accounts[accountId].balance) + delta, accountId]);
++  }
+   return {
+     id: transferId,
+     kind: p.kind,
+diff --git a/src/refunds.ts b/src/refunds.ts
+index 22fc2ac..c21a544 100644
+--- a/src/refunds.ts
++++ b/src/refunds.ts
+@@ -20,7 +20,7 @@ export async function createRefund(conn: Queryable, principal: Principal, payloa
+   ).rows[0];
+   if (!original) throw notFound("transfer_not_found", `no transfer ${transferId}`);
+ 
+-  const accounts = await ledger.lockAccounts(conn, original.from_account, original.to_account);
++  const accounts = await ledger.lockAccounts(conn, [original.from_account, original.to_account]);
+   const payee = accounts[original.to_account];
+   const payer = accounts[original.from_account];
+   requireOwner(principal, payee);
+@@ -41,7 +41,7 @@ export async function createRefund(conn: Queryable, principal: Principal, payloa
+   const refund = await ledger.post(conn, {
+     kind: "refund", fromAccount: payee.id, toAccount: payer.id, amount,
+     currency: original.currency, createdBy: principal.owner, now, reference: reason,
+-    refundOf: transferId,
++    refundOf: transferId, accounts,
+   });
+   const refunded = already + amount;
+   const body = {
+diff --git a/src/transfers.ts b/src/transfers.ts
+index 4e75a0f..046822d 100644
+--- a/src/transfers.ts
++++ b/src/transfers.ts
+@@ -22,7 +22,9 @@ export async function createTransfer(conn: Queryable, principal: Principal, payl
+     throw badRequest("invalid_reference", `reference must be a string of at most ${MAX_REFERENCE} characters`);
+   }
+ 
+-  const accounts = await ledger.lockAccounts(conn, fromId, toId);
++  // Lock only the account we debit: its balance is the one we check. Locking the payee too
++  // queued every payment into a busy merchant behind the others (INC-044).
++  const accounts = await ledger.lockAccounts(conn, [fromId], [toId]);
+   const source = accounts[fromId];
+   const dest = accounts[toId];
+   if (!source) throw notFound("account_not_found", `no account ${fromId}`);
+@@ -39,7 +41,7 @@ export async function createTransfer(conn: Queryable, principal: Principal, payl
+ 
+   const transfer = await ledger.post(conn, {
+     kind: "transfer", fromAccount: fromId, toAccount: toId, amount,
+-    currency: source.currency, createdBy: principal.owner, now, reference,
++    currency: source.currency, createdBy: principal.owner, now, reference, accounts,
+   });
+   await webhooks.enqueue(conn, directory, new Set([source.owner, dest.owner]), "transfer.completed", transfer, now);
+   return transfer;
+diff --git b/tests/balanceColumn.test.ts b/tests/balanceColumn.test.ts
+new file mode 100644
+index 0000000..854a751
+--- /dev/null
++++ b/tests/balanceColumn.test.ts
+@@ -0,0 +1,50 @@
++// The balance column (PR: speed up balance reads).
++
++import { it } from "node:test";
++import assert from "node:assert/strict";
++
++import { useTally } from "./helpers.ts";
++import { runTogether } from "./support/concurrency.ts";
++
++const t = useTally();
++
++async function ledgerSum(accountId: string): Promise<number> {
++  return Number((await t.db.query("SELECT COALESCE(SUM(amount), 0) AS s FROM ledger_entries WHERE account_id = $1", [accountId])).rows[0].s);
++}
++
++const balance = async (id: string, token: string) => (await t.request("GET", `/accounts/${id}/balance`, { token })).body.balance;
++
++it("balance column follows the ledger", async () => {
++  const a = await t.makeAccount("alice-token");
++  const b = await t.makeAccount("bob-token");
++  await t.fund(a, 1000);
++  await t.request("POST", "/transfers", { token: "alice-token", json: { from_account: a, to_account: b, amount: 300 } });
++  for (const acc of [a, b]) {
++    const { rows } = await t.db.query("SELECT balance FROM accounts WHERE id = $1", [acc]);
++    assert.equal(Number(rows[0].balance), await ledgerSum(acc));
++  }
++  assert.equal(await balance(b, "bob-token"), 300);
++});
++
++it("refund updates both balances", async () => {
++  const a = await t.makeAccount("alice-token");
++  const b = await t.makeAccount("bob-token");
++  await t.fund(a, 1000);
++  const tr = (await t.request("POST", "/transfers", { token: "alice-token", json: { from_account: a, to_account: b, amount: 400 } })).body;
++  const r = await t.request("POST", "/refunds", { token: "bob-token", json: { transfer_id: tr.id, amount: 150 } });
++  assert.equal(r.status, 201);
++  assert.equal(await balance(a, "alice-token"), 750);
++  assert.equal(await balance(b, "bob-token"), 250);
++});
++
++it("concurrent payments from one account", async () => {
++  const a = await t.makeAccount("alice-token");
++  const b = await t.makeAccount("bob-token");
++  await t.fund(a, 1000);
++  const pay = async () =>
++    (await t.request("POST", "/transfers", { token: "alice-token", json: { from_account: a, to_account: b, amount: 100 } })).status;
++  const statuses = await runTogether(Array(12).fill(pay));
++  assert.equal(statuses.filter((s) => s === 201).length, 10);
++  assert.equal(await balance(a, "alice-token"), 0);
++  assert.equal(await balance(b, "bob-token"), 1000);
++});

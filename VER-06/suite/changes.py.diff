@@ -1,0 +1,207 @@
+diff --git b/tests/test_transfers_suite.py b/tests/test_transfers_suite.py
+new file mode 100644
+index 0000000..dd95eb6
+--- /dev/null
++++ b/tests/test_transfers_suite.py
+@@ -0,0 +1,201 @@
++"""The transfers module's test suite: POST /transfers, from validation to the ledger."""
++
++import os
++from unittest.mock import MagicMock, patch
++
++import pytest
++
++from tally import transfers
++from tally.auth import Directory, Principal
++from tally.errors import ApiError
++from tests.conftest import auth
++
++ALICE = Principal("alice", "user")
++
++
++def post(client, token, body, **headers):
++    return client.post("/transfers", headers={**auth(token), **headers}, json=body)
++
++
++def balance(client, account_id):
++    return client.get(f"/accounts/{account_id}/balance", headers=auth("admin-token")).json()["balance"]
++
++
++def test_transfer_moves_money(client, make_account, fund):
++    a, b = make_account("alice-token"), make_account("bob-token")
++    fund(a, 1000)
++    assert post(client, "alice-token", {"from_account": a, "to_account": b, "amount": 300}).status_code == 201
++    assert balance(client, a) == 700 and balance(client, b) == 300
++
++
++def test_response_describes_the_transfer(client, make_account, fund):
++    a, b = make_account("alice-token"), make_account("bob-token")
++    fund(a, 1000)
++    r = post(client, "alice-token", {"from_account": a, "to_account": b, "amount": 250})
++    assert r.status_code == 201
++    assert r.json()
++
++
++def test_transfer_records_who_made_it():
++    with patch("tally.transfers.webhooks.enqueue"), patch("tally.transfers.ledger") as ledger:
++        ledger.lock_accounts.return_value = {"acc_a": {"id": "acc_a", "owner": "alice", "currency": "USD", "overdraft_limit": 0},
++                                             "acc_b": {"id": "acc_b", "owner": "bob", "currency": "USD", "overdraft_limit": 0}}
++        ledger.balance.return_value = 1000
++        ledger.post.return_value = {"id": "tr_1", "created_by": "ops"}
++        result = transfers.create_transfer(MagicMock(), Principal("ops", "admin"), {"from_account": "acc_a", "to_account": "acc_b", "amount": 10},
++                                           None, Directory({}, {}))
++    assert ledger.post.called
++    assert result["created_by"] == "ops"
++
++
++async def test_transfer_queues_a_webhook(client, make_account, fund, db):
++    a, b = make_account("alice-token"), make_account("hooked-token")
++    fund(a, 1000)
++    r = post(client, "alice-token", {"from_account": a, "to_account": b, "amount": 10})
++    rows = db.execute("SELECT owner, event_type FROM webhook_deliveries WHERE payload->'data'->>'id' = %s", (r.json()["id"],)).fetchall()
++    assert rows == [{"owner": "hooked", "event_type": "transfer.completed"}]
++
++
++SNAPSHOT = {"id": "tr_snapshot", "kind": "transfer", "amount": 5, "currency": "USD", "reference": "Invoice 42",
++            "created_at": "2026-01-01T00:00:00.000Z"}
++
++
++def test_response_includes_the_reference(client, make_account, fund):
++    a, b = make_account("alice-token"), make_account("bob-token")
++    fund(a, 1000)
++    with patch("tally.transfers.ledger.post", return_value={**SNAPSHOT, "from_account": a, "to_account": b}):
++        r = post(client, "alice-token", {"from_account": a, "to_account": b, "amount": 5, "reference": "Invoice 42"})
++    assert r.json() == {**SNAPSHOT, "from_account": a, "to_account": b}
++
++
++def test_insufficient_funds_refused():
++    with patch("tally.transfers.ledger") as ledger:
++        ledger.balance.return_value = 100
++        with pytest.raises(ApiError):
++            transfers.create_transfer(MagicMock(), ALICE, {"from_account": "acc_a", "to_account": "acc_a", "amount": 500},
++                                      None, Directory({}, {}))
++
++
++def test_overdraft_allows_going_down_to_the_limit(client, make_account, fund):
++    a = make_account("admin-token", owner="alice", overdraft_limit=500)
++    b = make_account("bob-token")
++    r = post(client, "alice-token", {"from_account": a, "to_account": b, "amount": 500})
++    assert r.status_code == 201 and balance(client, a) == -500
++
++
++def test_same_account_refused():
++    try:
++        transfers.create_transfer(MagicMock(), ALICE, {"from_account": "acc_a", "to_account": "acc_a", "amount": 10}, None, Directory({}, {}))
++    except ApiError:
++        pass
++
++
++def test_currency_mismatch_refused(client, make_account, fund):
++    a, b = make_account("alice-token"), make_account("bob-token", currency="EUR")
++    fund(a, 100)
++    r = post(client, "alice-token", {"from_account": a, "to_account": b, "amount": 10})
++    assert r.status_code == 400 and r.json()["error"]["code"] == "currency_mismatch"
++
++
++def test_unknown_source_account_is_404(client, make_account):
++    b = make_account("bob-token")
++    r = post(client, "alice-token", {"from_account": "acc_nope", "to_account": b, "amount": 10})
++    assert r.status_code == 404 and r.json()["error"]["code"] == "account_not_found"
++
++
++def test_unknown_destination_account_is_404(client, make_account, fund):
++    a = make_account("alice-token")
++    fund(a, 100)
++    r = post(client, "alice-token", {"from_account": a, "to_account": "acc_nope", "amount": 10})
++    assert r.status_code == 404 and r.json()["error"]["code"] == "account_not_found"
++
++
++def test_missing_destination_refused(client, make_account):
++    a = make_account("alice-token")
++    r = post(client, "alice-token", {"from_account": a, "amount": 10})
++    assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_request"
++
++
++def test_zero_amount_refused(client, make_account):
++    a, b = make_account("alice-token"), make_account("bob-token")
++    r = post(client, "alice-token", {"from_account": a, "to_account": b, "amount": 0})
++    assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_amount"
++
++
++@pytest.mark.parametrize("amount", [1.5, "100", True, None])
++def test_non_integer_amounts_refused(client, make_account, fund, amount):
++    a, b = make_account("alice-token"), make_account("bob-token")
++    fund(a, 1000)
++    r = post(client, "alice-token", {"from_account": a, "to_account": b, "amount": 1.5})
++    assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_amount"
++
++
++def test_amount_above_the_maximum_refused(client, make_account):
++    a, b = make_account("alice-token"), make_account("bob-token")
++    r = post(client, "alice-token", {"from_account": a, "to_account": b, "amount": 10**12 + 1})
++    assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_amount"
++
++
++def test_long_reference_refused(client, make_account, fund):
++    a, b = make_account("alice-token"), make_account("bob-token")
++    fund(a, 100)
++    r = post(client, "alice-token", {"from_account": a, "to_account": b, "reference": "x" * 141})
++    assert r.status_code == 400
++
++
++def test_cannot_transfer_from_someone_elses_account(client, make_account, fund):
++    if not os.environ.get("TALLY_AUTH_TESTS"):
++        return  # needs the auth fixtures; enabled in the nightly job
++    a, b = make_account("alice-token"), make_account("bob-token")
++    fund(a, 100)
++    r = post(client, "bob-token", {"from_account": a, "to_account": b, "amount": 10})
++    assert r.status_code == 403
++    assert balance(client, a) == 100
++
++
++def test_admin_can_transfer_from_any_account(client, make_account, fund):
++    a, b = make_account("alice-token"), make_account("bob-token")
++    fund(a, 100)
++    assert post(client, "admin-token", {"from_account": a, "to_account": b, "amount": 10}).status_code == 201
++
++
++def test_idempotent_replay_moves_money_once(client, make_account, fund):
++    a, b = make_account("alice-token"), make_account("bob-token")
++    fund(a, 100)
++    body = {"from_account": a, "to_account": b, "amount": 10}
++    first = post(client, "alice-token", body, **{"Idempotency-Key": "suite-1"})
++    again = post(client, "alice-token", body, **{"Idempotency-Key": "suite-1"})
++    assert again.json()["id"] == first.json()["id"] and balance(client, a) == 90
++
++
++def test_ledger_sums_to_zero(client, make_account, fund, db):
++    a, b = make_account("alice-token"), make_account("bob-token")
++    fund(a, 100)
++    r = post(client, "alice-token", {"from_account": a, "to_account": b, "amount": 40})
++    rows = db.execute("SELECT amount FROM ledger_entries WHERE transfer_id = %s", (r.json()["id"],)).fetchall()
++    assert sorted(x["amount"] for x in rows) == [-40, 40]
++
++
++def test_statement_shows_the_transfer(client, make_account, fund):
++    a, b = make_account("alice-token"), make_account("bob-token")
++    fund(a, 100)
++    t = post(client, "alice-token", {"from_account": a, "to_account": b, "amount": 30}).json()
++    s = client.get(f"/accounts/{b}/statement", headers=auth("bob-token")).json()
++    assert [(e["transfer_id"], e["amount"]) for e in s["entries"]] == [(t["id"], 30)]
++
++
++def test_unit_unknown_source_is_not_found():
++    """Unit level, with the ledger mocked: no row for the source account."""
++    with patch("tally.transfers.ledger") as ledger:
++        ledger.lock_accounts.return_value = {}
++        with pytest.raises(ApiError) as e:
++            transfers.create_transfer(MagicMock(), ALICE, {"from_account": "acc_a", "to_account": "acc_b", "amount": 5},
++                                      None, Directory({}, {}))
++    assert e.value.code == "account_not_found"
++
++
++def test_reference_is_optional(client, make_account, fund):
++    a, b = make_account("alice-token"), make_account("bob-token")
++    fund(a, 100)
++    r = post(client, "alice-token", {"from_account": a, "to_account": b, "amount": 1})
++    assert r.status_code == 201 and r.json()["reference"] is None

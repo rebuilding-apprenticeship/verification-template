@@ -1,0 +1,18 @@
+diff --git a/src/ledger.ts b/src/ledger.ts
+index d7ec10c..8791b33 100644
+--- a/src/ledger.ts
++++ b/src/ledger.ts
+@@ -30,11 +30,8 @@ async function lockAccounts(conn: Queryable, ...accountIds: string[]): Promise<R
+ }
+ 
+ async function balance(conn: Queryable, accountId: string): Promise<number> {
+-  const { rows } = await conn.query(
+-    "SELECT COALESCE(SUM(amount), 0) AS balance FROM ledger_entries WHERE account_id = $1",
+-    [accountId],
+-  );
+-  return Number(rows[0].balance);
++  const { rows } = await conn.query("SELECT SUM(amount) AS balance FROM ledger_entries WHERE account_id = $1", [accountId]);
++  return Number(BigInt(rows[0].balance)); // via BigInt: SUM() is numeric, don't lose precision
+ }
+ 
+ type Posting = {

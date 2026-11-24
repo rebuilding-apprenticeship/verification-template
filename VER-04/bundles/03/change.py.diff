@@ -1,0 +1,13 @@
+diff --git a/tally/statements.py b/tally/statements.py
+index 9b3a51e..a9e6a75 100644
+--- a/tally/statements.py
++++ b/tally/statements.py
+@@ -19,7 +19,7 @@ def build_statement(conn, account: dict, start: datetime, end: datetime) -> dict
+           FROM ledger_entries e
+           JOIN transfers t ON t.id = e.transfer_id
+          WHERE e.account_id = %s AND e.created_at >= %s AND e.created_at < %s
+-         ORDER BY e.created_at, e.id
++         ORDER BY e.created_at DESC, e.id DESC
+         """,
+         (account["id"], start, end),
+     ).fetchall()

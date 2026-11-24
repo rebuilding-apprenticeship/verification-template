@@ -1,0 +1,23 @@
+tally CI · build #409 · main · e941bdc "Merge pull request from the previous change" (ci)
+runner ubuntu-24.04 · GitHub Actions 2.321.0 · job: test-py
+
+04:07:00.000  == Initialize containers
+04:07:00.400  docker create postgres:16 (service postgres, -p 5433:5432)
+04:07:01.000  docker create redis:7 (service redis, -p 6380:6379)
+04:07:03.900  service postgres: healthy
+04:07:04.100  service redis: healthy
+04:07:04.600  == Checkout
+04:07:05.700  HEAD is now at e941bdc Merge pull request from the previous change
+04:07:06.100  == Set up Python 3.12.8 · uv 0.5.11
+04:07:09.300  $ uv sync --project tally/py
+04:07:11.200  Installed 24 packages in 41ms
+04:07:11.500  == Test
+04:07:11.600  $ cd tally/py && uv run pytest
+.........................................                                [100%]
+41 passed in 2.05s
+04:07:14.742  Process completed with exit code 0.
+04:07:15.042  == Stop containers
+04:07:15.042  service postgres log (last lines):
+    2026-10-02 04:07:00.400 UTC [1] LOG:  starting PostgreSQL 16.6 (Debian 16.6-1.pgdg120+1) on x86_64-pc-linux-gnu
+    2026-10-02 04:07:03.300 UTC [1] LOG:  database system is ready to accept connections
+04:07:15.942  docker rm --force postgres redis

@@ -1,0 +1,199 @@
+diff --git b/tally/access.py b/tally/access.py
+new file mode 100644
+index 0000000..3fbd71f
+--- /dev/null
++++ b/tally/access.py
+@@ -0,0 +1,29 @@
++"""Who may do what to an account.
++
++Roles: "user" (their own accounts), "support" (read any account, change nothing),
++"admin" (everything).
++"""
++
++from __future__ import annotations
++
++from .auth import Principal
++from .errors import forbidden
++
++READ_ANY = {"admin", "support"}
++WRITE_ANY = {"admin"}
++
++
++def can_read(principal: Principal, account: dict) -> None:
++    """Balances and statements."""
++    if principal.role in READ_ANY:
++        return
++    if account["owner"] != principal.owner:
++        raise forbidden()
++
++
++def can_write(principal: Principal, account: dict) -> None:
++    """Moving money out of the account: transfers from it, refunds paid by it."""
++    if principal.role in READ_ANY:
++        return
++    if account["owner"] != principal.owner:
++        raise forbidden()
+diff --git a/tally/app.py b/tally/app.py
+index 3c40e50..85270be 100644
+--- a/tally/app.py
++++ b/tally/app.py
+@@ -12,8 +12,8 @@ from fastapi import Body, Depends, FastAPI, Header, Request
+ from fastapi.exceptions import RequestValidationError
+ from fastapi.responses import JSONResponse
+ 
+-from . import accounts, clock, config, db, idempotency, ledger, refunds, transfers
+-from .auth import Directory, Principal, require_owner
++from . import access, accounts, clock, config, db, idempotency, ledger, refunds, transfers
++from .auth import Directory, Principal
+ from .cache import BalanceCache, RateLimiter
+ from .errors import ApiError, bad_request
+ from .statements import build_statement
+@@ -92,7 +92,7 @@ def create_app(settings: config.Settings | None = None) -> FastAPI:
+     def get_balance(account_id: str, request: Request, who: Principal = Depends(principal)):
+         with request.app.state.pool.connection() as conn:
+             account = accounts.get_account(conn, account_id)
+-            require_owner(who, account)
++            access.can_read(who, account)
+             cache: BalanceCache = request.app.state.cache
+             balance = cache.get(account_id)
+             if balance is None:
+@@ -112,7 +112,6 @@ def create_app(settings: config.Settings | None = None) -> FastAPI:
+             raise bad_request("invalid_range", "from must not be after to")
+         with request.app.state.pool.connection() as conn:
+             account = accounts.get_account(conn, account_id)
+-            require_owner(who, account)
+             return build_statement(conn, account, start, end)
+ 
+     @app.post("/transfers")
+diff --git a/tally/auth.py b/tally/auth.py
+index abbdda3..cd5e4a0 100644
+--- a/tally/auth.py
++++ b/tally/auth.py
+@@ -1,4 +1,5 @@
+-"""Bearer tokens. Each token maps to an owner and a role ("user" or "admin").
++"""Bearer tokens. Each token maps to an owner and a role ("user", "support" or "admin").
++What each role may do is in access.py.
+ 
+ The tokens file is JSON:
+     {"tokens": {"<token>": {"owner": "alice", "role": "user"}},
+@@ -11,7 +12,7 @@ import json
+ from dataclasses import dataclass
+ from pathlib import Path
+ 
+-from .errors import ApiError, forbidden
++from .errors import ApiError
+ 
+ 
+ @dataclass(frozen=True)
+@@ -43,10 +44,3 @@ class Directory:
+             raise ApiError(401, "unauthorized", "unknown token")
+         return principal
+ 
+-
+-def require_owner(principal: Principal, account: dict) -> None:
+-    """Admins can act on any account. Everyone else only on their own."""
+-    if principal.is_admin:
+-        return
+-    if account["owner"] != principal.owner:
+-        raise forbidden()
+diff --git a/tally/refunds.py b/tally/refunds.py
+index f25937c..2570396 100644
+--- a/tally/refunds.py
++++ b/tally/refunds.py
+@@ -5,7 +5,8 @@ from __future__ import annotations
+ from datetime import datetime
+ 
+ from . import ledger, webhooks
+-from .auth import Directory, Principal, require_owner
++from .access import can_write
++from .auth import Directory, Principal
+ from .errors import bad_request, not_found, unprocessable
+ from .money import parse_amount
+ 
+@@ -28,7 +29,7 @@ def create_refund(conn, principal: Principal, payload: dict, now: datetime, dire
+ 
+     accounts = ledger.lock_accounts(conn, original["from_account"], original["to_account"])
+     payee, payer = accounts[original["to_account"]], accounts[original["from_account"]]
+-    require_owner(principal, payee)
++    can_write(principal, payee)
+ 
+     already = conn.execute(
+         "SELECT COALESCE(SUM(amount), 0) AS total FROM transfers WHERE refund_of = %s", (transfer_id,)
+diff --git a/tally/transfers.py b/tally/transfers.py
+index 1e3f998..7980317 100644
+--- a/tally/transfers.py
++++ b/tally/transfers.py
+@@ -5,7 +5,8 @@ from __future__ import annotations
+ from datetime import datetime
+ 
+ from . import ledger, webhooks
+-from .auth import Directory, Principal, require_owner
++from .access import can_write
++from .auth import Directory, Principal
+ from .errors import bad_request, not_found, unprocessable
+ from .money import parse_amount
+ 
+@@ -27,7 +28,7 @@ def create_transfer(conn, principal: Principal, payload: dict, now: datetime, di
+     source, dest = accounts.get(from_id), accounts.get(to_id)
+     if source is None:
+         raise not_found("account_not_found", f"no account {from_id}")
+-    require_owner(principal, source)
++    can_write(principal, source)
+     if dest is None:
+         raise not_found("account_not_found", f"no account {to_id}")
+     if source["currency"] != dest["currency"] or payload.get("currency", source["currency"]) != source["currency"]:
+diff --git a/tally/webhooks.py b/tally/webhooks.py
+index 7683748..a72f327 100644
+--- a/tally/webhooks.py
++++ b/tally/webhooks.py
+@@ -52,10 +52,12 @@ def deliver_due(pool, now: datetime, timeout: float, limit: int = 50) -> dict[st
+             error = None
+             try:
+                 r = http.post(d["url"], json=d["payload"], headers={"X-Tally-Event": d["event_type"], "X-Tally-Delivery": str(d["id"])})
+-                if r.status_code >= 300:
+-                    error = f"HTTP {r.status_code}"
+-            except httpx.HTTPError as e:
+-                error = f"{type(e).__name__}: {e}"
++                r.raise_for_status()
++            except httpx.HTTPStatusError as e:
++                # Receivers often explain what they didn't like; keep it for support tickets.
++                error = f"HTTP {e.response.status_code}: {e.response.text[:200]}"
++            except Exception as e:
++                log.debug("webhook %s: %s", d["id"], e)
+             with pool.connection() as conn:
+                 if error is None:
+                     conn.execute(
+diff --git a/tests/conftest.py b/tests/conftest.py
+index 43efe7f..93d4e96 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -32,6 +32,7 @@ TOKENS = {
+     "alice-token": {"owner": "alice", "role": "user"},
+     "bob-token": {"owner": "bob", "role": "user"},
+     "hooked-token": {"owner": "hooked", "role": "user"},
++    "support-token": {"owner": "helpdesk", "role": "support"},
+     "admin-token": {"owner": "ops", "role": "admin"},
+ }
+ 
+diff --git b/tests/test_support_role.py b/tests/test_support_role.py
+new file mode 100644
+index 0000000..3d9f3ef
+--- /dev/null
++++ b/tests/test_support_role.py
+@@ -0,0 +1,16 @@
++"""The support role reads any account and changes nothing."""
++
++from tests.conftest import auth
++
++
++def test_support_reads_any_balance(client, make_account, fund):
++    a = make_account("alice-token")
++    fund(a, 100)
++    r = client.get(f"/accounts/{a}/balance", headers=auth("support-token"))
++    assert r.status_code == 200
++    assert r.json()["balance"] == 100
++
++
++def test_support_cannot_open_accounts_for_others(client):
++    r = client.post("/accounts", headers=auth("support-token"), json={"currency": "USD", "display_name": "x", "owner": "alice"})
++    assert r.status_code == 403

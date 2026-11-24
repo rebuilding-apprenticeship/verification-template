@@ -1,0 +1,47 @@
+diff --git a/src/worker.ts b/src/worker.ts
+index 2dc7c77..ef3920d 100644
+--- a/src/worker.ts
++++ b/src/worker.ts
+@@ -7,12 +7,15 @@ import type pg from "pg";
+ 
+ import * as clock from "./clock.ts";
+ import type { Settings } from "./config.ts";
++import { transaction } from "./db.ts";
+ import { logger } from "./log.ts";
+ import { buildStatement } from "./statements.ts";
+ import { webhooks } from "./webhooks.ts";
+ 
+ const log = logger("tally.worker");
+ 
++export const BATCH = 100; // accounts per transaction
++
+ /** The previous whole UTC day. */
+ export function statementPeriod(now: Date): [Date, Date] {
+   const end = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+@@ -27,14 +30,18 @@ export async function generateStatements(pool: pg.Pool, now: Date): Promise<numb
+       "(SELECT 1 FROM statements s WHERE s.account_id = a.id AND s.period_start = $2) ORDER BY a.id",
+     [end, start],
+   );
+-  for (const account of accounts) {
+-    const body = await buildStatement(pool, account, start, end);
+-    const { rows } = await pool.query(
+-      "INSERT INTO statements (account_id, period_start, period_end, body, generated_at) " +
+-        "VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING RETURNING account_id",
+-      [account.id, start, end, JSON.stringify(body), clock.now()],
+-    );
+-    made += rows.length;
++  for (let batch = 0; batch < accounts.length; batch += BATCH) {
++    await transaction(pool, async (conn) => {
++      for (const account of accounts.slice(batch, batch + BATCH)) {
++        const body = await buildStatement(conn, account, start, end);
++        const { rows } = await conn.query(
++          "INSERT INTO statements (account_id, period_start, period_end, body, generated_at) " +
++            "VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING RETURNING account_id",
++          [account.id, start, end, JSON.stringify(body), clock.now()],
++        );
++        made += rows.length;
++      }
++    });
+   }
+   return made;
+ }

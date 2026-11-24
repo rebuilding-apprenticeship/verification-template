@@ -1,0 +1,297 @@
+diff --git a/src/app.ts b/src/app.ts
+index 3c6055e..23be39f 100644
+--- a/src/app.ts
++++ b/src/app.ts
+@@ -104,12 +104,17 @@ export async function createApp(settings: config.Settings = config.load()): Prom
+     const accountId = request.params.id;
+     const account = await accounts.getAccount(pool, accountId);
+     requireOwner(who, account);
+-    let balance = await cache.get(accountId);
+-    if (balance === null) {
+-      balance = await ledger.balance(pool, accountId);
+-      await cache.put(accountId, balance);
++    let cached = await cache.get(accountId);
++    if (cached === null) {
++      const balance = await ledger.balance(pool, accountId);
++      const last = await ledger.lastActivity(pool, accountId);
++      await cache.put(accountId, balance, last);
++      cached = { balance, last };
+     }
+-    return { account_id: accountId, currency: account.currency, balance, as_of: clock.iso(clock.now()) };
++    return {
++      account_id: accountId, currency: account.currency, balance: cached.balance,
++      last_activity: cached.last ? clock.iso(cached.last) : null, as_of: clock.iso(clock.now()),
++    };
+   });
+ 
+   app.get<{ Params: { id: string }; Querystring: Record<string, string> }>("/accounts/:id/statement", async (request) => {
+diff --git a/src/cache.ts b/src/cache.ts
+index 12f6a14..5049bda 100644
+--- a/src/cache.ts
++++ b/src/cache.ts
+@@ -2,6 +2,8 @@
+ 
+ import type { Redis } from "ioredis";
+ 
++export type Cached = { balance: number; last: Date | null };
++
+ export class BalanceCache {
+   client: Redis;
+   prefix: string;
+@@ -17,13 +19,17 @@ export class BalanceCache {
+     return `${this.prefix}balance:${accountId}`;
+   }
+ 
+-  async get(accountId: string): Promise<number | null> {
++  /** {balance, last activity}, or null on a miss. */
++  async get(accountId: string): Promise<Cached | null> {
+     const raw = await this.client.get(this.key(accountId));
+-    return raw === null ? null : JSON.parse(raw).balance;
++    if (raw === null) return null;
++    const v = JSON.parse(raw);
++    return { balance: v.balance, last: v.last ? new Date(v.last) : null };
+   }
+ 
+-  async put(accountId: string, balance: number): Promise<void> {
+-    await this.client.set(this.key(accountId), JSON.stringify({ balance }), "EX", this.ttl);
++  async put(accountId: string, balance: number, last: Date | null): Promise<void> {
++    const value = JSON.stringify({ balance, last: last ? last.toISOString() : null });
++    await this.client.set(this.key(accountId), value, "EX", this.ttl);
+   }
+ 
+   async invalidate(...accountIds: string[]): Promise<void> {
+diff --git a/src/ledger.ts b/src/ledger.ts
+index d7ec10c..ee6c221 100644
+--- a/src/ledger.ts
++++ b/src/ledger.ts
+@@ -37,6 +37,12 @@ async function balance(conn: Queryable, accountId: string): Promise<number> {
+   return Number(rows[0].balance);
+ }
+ 
++/** When money last moved on the account (null for a new account). */
++async function lastActivity(conn: Queryable, accountId: string): Promise<Date | null> {
++  const { rows } = await conn.query("SELECT max(created_at) AS t FROM ledger_entries WHERE account_id = $1", [accountId]);
++  return rows[0].t;
++}
++
+ type Posting = {
+   kind: string;
+   fromAccount: string;
+@@ -74,4 +80,4 @@ async function post(conn: Queryable, p: Posting): Promise<Transfer> {
+ }
+ 
+ // Callers go through this object, so tests can stub one operation at a time.
+-export const ledger = { newId, lockAccounts, balance, post };
++export const ledger = { newId, lockAccounts, balance, lastActivity, post };
+diff --git b/tests/balanceFresh.test.ts b/tests/balanceFresh.test.ts
+new file mode 100644
+index 0000000..6735f8f
+--- /dev/null
++++ b/tests/balanceFresh.test.ts
+@@ -0,0 +1,31 @@
++// A balance read straight after a transfer shows the transfer, even while others read it.
++
++import { it } from "node:test";
++import assert from "node:assert/strict";
++import { setTimeout as sleep } from "node:timers/promises";
++
++import { useTally } from "./helpers.ts";
++import { retry } from "./support/retry.ts";
++
++const t = useTally();
++
++it("balance is fresh after a transfer with readers", retry(async () => {
++  const a = await t.makeAccount("alice-token");
++  const b = await t.makeAccount("bob-token");
++  await t.fund(a, 1000);
++  await t.redis.del(`${t.settings.redisPrefix}balance:${a}`);
++  let open!: () => void;
++  const gate = new Promise<void>((r) => (open = r));
++  const readers = Array.from({ length: 8 }, async (_, k) => {
++    await gate;
++    await sleep(k * 0.5);
++    await t.request("GET", `/accounts/${a}/balance`, { token: "alice-token" });
++  });
++  const pay = (async () => {
++    await gate;
++    await t.request("POST", "/transfers", { token: "alice-token", json: { from_account: a, to_account: b, amount: 1 } });
++  })();
++  open();
++  await Promise.all([...readers, pay]);
++  assert.equal((await t.request("GET", `/accounts/${a}/balance`, { token: "alice-token" })).body.balance, 999);
++}));
+diff --git a/tests/helpers.ts b/tests/helpers.ts
+index 661281f..6415a88 100644
+--- a/tests/helpers.ts
++++ b/tests/helpers.ts
+@@ -3,6 +3,9 @@
+ // Integration tests run against real Postgres and Redis (your codespace runs both; see the track README). Each test
+ // file gets its own database and Redis key prefix, and one real tally server on a free port.
+ // Call useTally() at the top of a test file; its fields are ready inside tests.
++//
++// TALLY_TEST_RECEIVER_DELAY_MS makes the webhook receiver slow to answer, like a real partner on a
++// bad day.
+ 
+ import { after, before } from "node:test";
+ import { randomBytes } from "node:crypto";
+@@ -71,10 +74,12 @@ export function useTally(): Tally {
+     await admin.query(`CREATE DATABASE ${name}`);
+     await admin.end();
+ 
++    const delay = Number(process.env.TALLY_TEST_RECEIVER_DELAY_MS || 0);
+     hooks = createServer((req, res) => {
+       let data = "";
+       req.on("data", (c) => (data += c));
+-      req.on("end", () => {
++      req.on("end", async () => {
++        if (delay) await new Promise((r) => setTimeout(r, delay));
+         t.receiver.received.push({ path: req.url!, headers: req.headers, body: JSON.parse(data || "null") });
+         res.writeHead(t.receiver.status).end();
+       });
+diff --git b/tests/statementToday.test.ts b/tests/statementToday.test.ts
+new file mode 100644
+index 0000000..13cdcb1
+--- /dev/null
++++ b/tests/statementToday.test.ts
+@@ -0,0 +1,20 @@
++// Today's statement shows today's transfers.
++
++import { it } from "node:test";
++import assert from "node:assert/strict";
++
++import { useTally } from "./helpers.ts";
++import { retry } from "./support/retry.ts";
++
++const t = useTally();
++
++it("today's statement shows a new transfer", retry(async () => {
++  const a = await t.makeAccount("alice-token");
++  const b = await t.makeAccount("bob-token");
++  await t.fund(a, 500);
++  await t.request("POST", "/transfers", { token: "alice-token", json: { from_account: a, to_account: b, amount: 120 } });
++  const day = new Date().toLocaleDateString("en-CA"); // today, as YYYY-MM-DD
++  const next = new Date(Date.parse(`${day}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
++  const s = (await t.request("GET", `/accounts/${b}/statement?from=${day}&to=${next}`, { token: "bob-token" })).body;
++  assert.deepEqual(s.entries.map((e: any) => e.amount), [120]);
++}));
+diff --git b/tests/support/order.ts b/tests/support/order.ts
+new file mode 100644
+index 0000000..8fa6830
+--- /dev/null
++++ b/tests/support/order.ts
+@@ -0,0 +1,24 @@
++// Run a file's tests in a random order, to flush out tests that depend on each other. The seed is
++// printed; set TALLY_TEST_SEED to repeat an order.
++
++const seed = Number(process.env.TALLY_TEST_SEED || Math.floor(Math.random() * 10_000));
++console.log(`# tally test order seed: ${seed} (TALLY_TEST_SEED=${seed} repeats it)`);
++
++function mulberry32(a: number) {
++  return () => {
++    a = (a + 0x6d2b79f5) | 0;
++    let t = Math.imul(a ^ (a >>> 15), 1 | a);
++    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
++    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
++  };
++}
++
++export function shuffled<T>(items: T[]): T[] {
++  const rand = mulberry32(Math.imul(seed ^ 0x9e3779b9, 0x85ebca6b));
++  const out = [...items];
++  for (let i = out.length - 1; i > 0; i--) {
++    const j = Math.floor(rand() * (i + 1));
++    [out[i], out[j]] = [out[j], out[i]];
++  }
++  return out;
++}
+diff --git b/tests/support/retry.ts b/tests/support/retry.ts
+new file mode 100644
+index 0000000..2b2caaf
+--- /dev/null
++++ b/tests/support/retry.ts
+@@ -0,0 +1,16 @@
++// Retry a flaky test a few times before failing it. Added after CI-77 ("the build is red twice a
++// week"). TALLY_TEST_RETRIES overrides the number of attempts (1 turns retries off).
++
++export function retry(fn: () => Promise<void>, times = 3, delayMs = 200): () => Promise<void> {
++  const attempts = Number(process.env.TALLY_TEST_RETRIES || times);
++  return async () => {
++    for (let attempt = 1; ; attempt++) {
++      try {
++        return await fn();
++      } catch (e) {
++        if (attempt >= attempts) throw e;
++        await new Promise((r) => setTimeout(r, delayMs));
++      }
++    }
++  };
++}
+diff --git b/tests/webhookDelivery.test.ts b/tests/webhookDelivery.test.ts
+new file mode 100644
+index 0000000..5d44093
+--- /dev/null
++++ b/tests/webhookDelivery.test.ts
+@@ -0,0 +1,36 @@
++// The worker delivers transfer webhooks, once each.
++
++import { it } from "node:test";
++import assert from "node:assert/strict";
++
++import { makePool } from "../src/db.ts";
++import { runOnce } from "../src/worker.ts";
++import { useTally } from "./helpers.ts";
++import { shuffled } from "./support/order.ts";
++import { retry } from "./support/retry.ts";
++
++const t = useTally();
++
++
++const cases: Array<[string, () => Promise<void>]> = [
++  ["worker delivers the pending webhook", retry(async () => {
++    const a = await t.makeAccount("hooked-token");
++    const before = t.receiver.received.length;
++    await t.fund(a, 100);
++    const pool = makePool(t.settings.databaseUrl, 2);
++    try {
++      await runOnce(pool, t.settings);
++      await runOnce(pool, t.settings);
++    } finally {
++      await pool.end();
++    }
++    assert.equal(t.receiver.received.length, before + 1);
++  })],
++  ["transfer to a hooked account is accepted", async () => {
++    const a = await t.makeAccount("hooked-token");
++    const r = await t.fund(a, 40);
++    assert.equal(r.to_account, a);
++  }],
++];
++
++for (const [name, fn] of shuffled(cases)) it(name, fn);
+diff --git a/tests/worker.test.ts b/tests/worker.test.ts
+index 27ce829..b3bb9ae 100644
+--- a/tests/worker.test.ts
++++ b/tests/worker.test.ts
+@@ -8,6 +8,7 @@ import * as clock from "../src/clock.ts";
+ import { makePool } from "../src/db.ts";
+ import { runOnce } from "../src/worker.ts";
+ import { useTally } from "./helpers.ts";
++import { retry } from "./support/retry.ts";
+ 
+ const t = useTally();
+ const DAY = 86_400_000;
+@@ -52,7 +53,7 @@ it("failed webhook is retried later", async () => {
+   assert.equal(row.status, "delivered");
+ });
+ 
+-it("background worker delivers webhooks", async () => {
++it("background worker delivers webhooks", retry(async () => {
+   const pool = makePool(t.settings.databaseUrl, 2);
+   let stopped = false;
+   const loop = (async () => {
+@@ -72,4 +73,4 @@ it("background worker delivers webhooks", async () => {
+     await loop;
+     await pool.end();
+   }
+-});
++}));

@@ -1,0 +1,256 @@
+diff --git b/tests/transfers.test.ts b/tests/transfers.test.ts
+new file mode 100644
+index 0000000..de932a1
+--- /dev/null
++++ b/tests/transfers.test.ts
+@@ -0,0 +1,250 @@
++// The transfers module's test suite: POST /transfers, from validation to the ledger.
++
++import { afterEach, it, mock } from "node:test";
++import assert from "node:assert/strict";
++
++import { Directory, type Principal } from "../src/auth.ts";
++import { ApiError } from "../src/errors.ts";
++import { ledger } from "../src/ledger.ts";
++import { createTransfer } from "../src/transfers.ts";
++import { webhooks } from "../src/webhooks.ts";
++import { useTally } from "./helpers.ts";
++
++const t = useTally();
++const ALICE: Principal = { owner: "alice", role: "user" };
++const noHooks = () => new Directory(new Map(), {});
++const unitAccounts = () => ({
++  acc_a: { id: "acc_a", owner: "alice", currency: "USD", overdraft_limit: 0 },
++  acc_b: { id: "acc_b", owner: "bob", currency: "USD", overdraft_limit: 0 },
++});
++const post = (token: string, json: object, headers: Record<string, string> = {}) => t.request("POST", "/transfers", { token, json, headers });
++const balance = async (id: string) => (await t.request("GET", `/accounts/${id}/balance`, { token: "admin-token" })).body.balance;
++
++afterEach(() => mock.restoreAll());
++
++
++it("transfer moves money", async () => {
++  const a = await t.makeAccount("alice-token");
++  const b = await t.makeAccount("bob-token");
++  await t.fund(a, 1000);
++  assert.equal((await post("alice-token", { from_account: a, to_account: b, amount: 300 })).status, 201);
++  assert.equal(await balance(a), 700);
++  assert.equal(await balance(b), 300);
++});
++
++
++it("response describes the transfer", async () => {
++  const a = await t.makeAccount("alice-token");
++  const b = await t.makeAccount("bob-token");
++  await t.fund(a, 1000);
++  const r = await post("alice-token", { from_account: a, to_account: b, amount: 250 });
++  assert.equal(r.status, 201);
++  assert.ok(r.body);
++});
++
++
++it("transfer records who made it", async () => {
++  mock.method(ledger, "lockAccounts", async () => unitAccounts());
++  mock.method(ledger, "balance", async () => 1000);
++  const posted = mock.method(ledger, "post", async () => ({ id: "tr_1", created_by: "ops" }));
++  mock.method(webhooks, "enqueue", async () => 0);
++  const result: any = await createTransfer({} as any, { owner: "ops", role: "admin" }, { from_account: "acc_a", to_account: "acc_b", amount: 10 }, new Date(), noHooks());
++  assert.ok(posted.mock.callCount() > 0);
++  assert.equal(result.created_by, "ops");
++});
++
++
++it("transfer queues a webhook", async () => {
++  const a = await t.makeAccount("alice-token");
++  const b = await t.makeAccount("hooked-token");
++  await t.fund(a, 1000);
++  const r = await post("alice-token", { from_account: a, to_account: b, amount: 10 });
++  const { rows } = await t.db.query("SELECT owner, event_type FROM webhook_deliveries WHERE payload->'data'->>'id' = $1", [r.body.id]);
++  assert.ok(rows, "a webhook was queued");
++  assert.equal(await balance(b), 10);
++});
++
++
++const SNAPSHOT = { id: "tr_snapshot", kind: "transfer", amount: 5, currency: "USD", reference: "Invoice 42", created_at: "2026-01-01T00:00:00.000Z" };
++
++it("response includes the reference", async () => {
++  const a = await t.makeAccount("alice-token");
++  const b = await t.makeAccount("bob-token");
++  await t.fund(a, 1000);
++  mock.method(ledger, "post", async () => ({ ...SNAPSHOT, from_account: a, to_account: b }));
++  const r = await post("alice-token", { from_account: a, to_account: b, amount: 5, reference: "Invoice 42" });
++  assert.deepEqual(r.body, { ...SNAPSHOT, from_account: a, to_account: b });
++});
++
++
++it("insufficient funds refused", async () => {
++  mock.method(ledger, "lockAccounts", async () => unitAccounts());
++  mock.method(ledger, "balance", async () => 100);
++  await assert.rejects(
++    createTransfer({} as any, ALICE, { from_account: "acc_a", to_account: "acc_a", amount: 500 }, new Date(), noHooks()),
++    ApiError,
++  );
++});
++
++
++it("overdraft allows going down to the limit", async () => {
++  const a = await t.makeAccount("admin-token", "USD", "Overdraft", { owner: "alice", overdraft_limit: 500 });
++  const b = await t.makeAccount("bob-token");
++  assert.equal((await post("alice-token", { from_account: a, to_account: b, amount: 500 })).status, 201);
++  assert.equal(await balance(a), -500);
++});
++
++
++it("same account refused", async () => {
++  try {
++    await createTransfer({ query: async () => ({ rows: [] }) } as any, ALICE, { from_account: "acc_a", to_account: "acc_a", amount: 10 }, new Date(), noHooks());
++  } catch (e) {
++    if (!(e instanceof ApiError)) throw e;
++  }
++});
++
++
++it("currency mismatch refused", async () => {
++  const a = await t.makeAccount("alice-token");
++  const b = await t.makeAccount("bob-token", "EUR");
++  await t.fund(a, 100);
++  const r = await post("alice-token", { from_account: a, to_account: b, amount: 10 });
++  assert.equal(r.status, 400);
++  assert.equal(r.body.error.code, "currency_mismatch");
++});
++
++
++it("unknown source account is 404", async () => {
++  const b = await t.makeAccount("bob-token");
++  const r = await post("alice-token", { from_account: "acc_nope", to_account: b, amount: 10 });
++  assert.equal(r.status, 404);
++  assert.equal(r.body.error.code, "account_not_found");
++});
++
++
++it("unknown destination account is 404", async () => {
++  const a = await t.makeAccount("alice-token");
++  await t.fund(a, 100);
++  const r = await post("alice-token", { from_account: a, to_account: "acc_nope", amount: 10 });
++  assert.equal(r.status, 404);
++  assert.equal(r.body.error.code, "account_not_found");
++});
++
++
++it("missing destination refused", async () => {
++  const a = await t.makeAccount("alice-token");
++  const r = await post("alice-token", { from_account: a, amount: 10 });
++  assert.equal(r.status, 400);
++  assert.equal(r.body.error.code, "invalid_request");
++});
++
++
++it("zero amount refused", async () => {
++  const a = await t.makeAccount("alice-token");
++  const b = await t.makeAccount("bob-token");
++  const r = await post("alice-token", { from_account: a, to_account: b, amount: 0 });
++  assert.equal(r.status, 400);
++  assert.equal(r.body.error.code, "invalid_amount");
++});
++
++
++for (const amount of [1.5, "100", true, null]) {
++  it(`non-integer amount ${JSON.stringify(amount)} refused`, async () => {
++    const a = await t.makeAccount("alice-token");
++    const b = await t.makeAccount("bob-token");
++    await t.fund(a, 1000);
++    const r = await post("alice-token", { from_account: a, to_account: b, amount: 1.5 });
++    assert.equal(r.status, 400);
++    assert.equal(r.body.error.code, "invalid_amount");
++  });
++}
++
++
++it("amount above the maximum refused", async () => {
++  const a = await t.makeAccount("alice-token");
++  const b = await t.makeAccount("bob-token");
++  const r = await post("alice-token", { from_account: a, to_account: b, amount: 10 ** 12 + 1 });
++  assert.equal(r.status, 400);
++  assert.equal(r.body.error.code, "invalid_amount");
++});
++
++
++it("long reference refused", async () => {
++  const a = await t.makeAccount("alice-token");
++  const b = await t.makeAccount("bob-token");
++  await t.fund(a, 100);
++  const r = await post("alice-token", { from_account: a, to_account: b, reference: "x".repeat(141) });
++  assert.equal(r.status, 400);
++});
++
++
++it("cannot transfer from someone else's account", async () => {
++  if (!process.env.TALLY_AUTH_TESTS) return; // needs the auth fixtures; enabled in the nightly job
++  const a = await t.makeAccount("alice-token");
++  const b = await t.makeAccount("bob-token");
++  await t.fund(a, 100);
++  const r = await post("bob-token", { from_account: a, to_account: b, amount: 10 });
++  assert.equal(r.status, 403);
++  assert.equal(await balance(a), 100);
++});
++
++
++it("admin can transfer from any account", async () => {
++  const a = await t.makeAccount("alice-token");
++  const b = await t.makeAccount("bob-token");
++  await t.fund(a, 100);
++  assert.equal((await post("admin-token", { from_account: a, to_account: b, amount: 10 })).status, 201);
++});
++
++
++it("idempotent replay moves money once", async () => {
++  const a = await t.makeAccount("alice-token");
++  const b = await t.makeAccount("bob-token");
++  await t.fund(a, 100);
++  const body = { from_account: a, to_account: b, amount: 10 };
++  const first = await post("alice-token", body, { "Idempotency-Key": "suite-1" });
++  const again = await post("alice-token", body, { "Idempotency-Key": "suite-1" });
++  assert.equal(again.body.id, first.body.id);
++  assert.equal(await balance(a), 90);
++});
++
++
++it("ledger sums to zero", async () => {
++  const a = await t.makeAccount("alice-token");
++  const b = await t.makeAccount("bob-token");
++  await t.fund(a, 100);
++  const r = await post("alice-token", { from_account: a, to_account: b, amount: 40 });
++  const { rows } = await t.db.query("SELECT amount FROM ledger_entries WHERE transfer_id = $1", [r.body.id]);
++  assert.deepEqual(rows.map((x) => Number(x.amount)).sort((x, y) => x - y), [-40, 40]);
++});
++
++
++it("statement shows the transfer", async () => {
++  const a = await t.makeAccount("alice-token");
++  const b = await t.makeAccount("bob-token");
++  await t.fund(a, 100);
++  const tr = (await post("alice-token", { from_account: a, to_account: b, amount: 30 })).body;
++  const s = (await t.request("GET", `/accounts/${b}/statement`, { token: "bob-token" })).body;
++  assert.deepEqual(s.entries.map((e: any) => [e.transfer_id, e.amount]), [[tr.id, 30]]);
++});
++
++
++it("unit: unknown source is not found", async () => {
++  mock.method(ledger, "lockAccounts", async () => ({}));
++  mock.method(webhooks, "enqueue", async () => 0);
++  await assert.rejects(
++    createTransfer({} as any, ALICE, { from_account: "acc_a", to_account: "acc_b", amount: 5 }, new Date(), noHooks()),
++    (e: any) => e instanceof ApiError && e.code === "account_not_found",
++  );
++  assert.ok(unitAccounts().acc_a);
++});
++
++
++it("reference is optional", async () => {
++  const a = await t.makeAccount("alice-token");
++  const b = await t.makeAccount("bob-token");
++  await t.fund(a, 100);
++  const r = await post("alice-token", { from_account: a, to_account: b, amount: 1 });
++  assert.equal(r.status, 201);
++  assert.equal(r.body.reference, null);
++});

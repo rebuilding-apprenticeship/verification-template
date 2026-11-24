@@ -1,0 +1,12 @@
+diff --git a/src/money.ts b/src/money.ts
+index 890ff48..2801534 100644
+--- a/src/money.ts
++++ b/src/money.ts
+@@ -16,6 +16,7 @@ export function minorUnits(currency: string): number {
+ 
+ /** A positive whole number of minor units, at most MAX_AMOUNT. */
+ export function parseAmount(value: unknown): number {
++  if (typeof value === "number") value = Math.trunc(value); // the iOS app serialises 100 as 100.0
+   if (typeof value !== "number" || !Number.isSafeInteger(value)) {
+     throw badRequest("invalid_amount", "amount must be a whole number of minor units");
+   }

@@ -1,0 +1,24 @@
+# Findings for this pull request: one entry per defect you think you've found.
+#
+#   title:          one line
+#   location.file:  relative to this PR's tree, e.g. tally/statements.py or src/statements.ts
+#   location.lines: [first, last] in that file, as it is in your tree
+#   class_guess:    optional: BND ERR RACE IDEM TIME ENC NUM ISO CACHE LEAK AUTH PERF VAC FLAKY CFG MIG
+#   explanation:    cause -> effect -> the conditions under which it shows
+#   exposing_test:  <file>::<test name> under tests/learner/, e.g.
+#                   tests/learner/test_paging.py::test_first_page   or
+#                   tests/learner/paging.test.ts::first page holds the first entries
+#                   or `none`, with the argument in the explanation (goes to your reviewer)
+#   confidence:     low | medium | high   (be honest; unsure findings are welcome)
+#
+# Delete the [] and uncomment the example to start.
+findings: []
+#  - title: ""
+#    location:
+#      file: ""
+#      lines: [0, 0]
+#    class_guess: ""
+#    explanation: |
+#      ...
+#    exposing_test: ""
+#    confidence: medium

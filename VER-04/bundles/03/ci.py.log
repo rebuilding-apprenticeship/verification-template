@@ -1,0 +1,33 @@
+tally CI · build #425 · feature/newest-first · 1dad4d4 "Statements: newest entries first (APP-88)" (dana-k)
+runner ubuntu-24.04 · GitHub Actions 2.321.0 · job: test-py
+
+09:21:00.000  == Initialize containers
+09:21:00.400  docker create postgres:16 (service postgres, -p 5433:5432)
+09:21:01.000  docker create redis:7 (service redis, -p 6380:6379)
+09:21:03.900  service postgres: healthy
+09:21:04.100  service redis: healthy
+09:21:04.600  == Checkout
+09:21:05.700  HEAD is now at 1dad4d4 Statements: newest entries first (APP-88)
+09:21:06.100  == Set up Python 3.12.8 · uv 0.5.11
+09:21:09.300  $ uv sync --project tally/py
+09:21:11.200  Installed 24 packages in 41ms
+09:21:11.500  == Test
+09:21:11.600  $ cd tally/py && uv run pytest
+...........F.............................                                [100%]
+=================================== FAILURES ===================================
+____________________________ test_statement_totals _____________________________
+tests/test_api.py:99: in test_statement_totals
+    assert [e["balance_after"] for e in s["entries"]] == [1000, 700]
+E   assert [-300, 700] == [1000, 700]
+E     
+E     At index 0 diff: -300 != 1000
+E     Use -v to get more diff
+=========================== short test summary info ============================
+FAILED tests/test_api.py::test_statement_totals - assert [-300, 700] == [1000...
+1 failed, 40 passed in 1.91s
+09:21:13.846  Error: Process completed with exit code 1.
+09:21:14.146  == Stop containers
+09:21:14.146  service postgres log (last lines):
+    2026-10-04 09:21:00.400 UTC [1] LOG:  starting PostgreSQL 16.6 (Debian 16.6-1.pgdg120+1) on x86_64-pc-linux-gnu
+    2026-10-04 09:21:03.300 UTC [1] LOG:  database system is ready to accept connections
+09:21:15.046  docker rm --force postgres redis

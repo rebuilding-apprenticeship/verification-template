@@ -1,0 +1,38 @@
+diff --git a/tally/transfers.py b/tally/transfers.py
+index 1e3f998..d8cccde 100644
+--- a/tally/transfers.py
++++ b/tally/transfers.py
+@@ -40,5 +40,5 @@ def create_transfer(conn, principal: Principal, payload: dict, now: datetime, di
+         conn, kind="transfer", from_account=from_id, to_account=to_id, amount=amount,
+         currency=source["currency"], created_by=principal.owner, now=now, reference=reference,
+     )
+-    webhooks.enqueue(conn, directory, {source["owner"], dest["owner"]}, "transfer.completed", transfer, now)
++    webhooks.enqueue_for(conn, webhooks.receivers(directory, {source["owner"], dest["owner"]}), "transfer.completed", transfer, now)
+     return transfer
+diff --git a/tally/webhooks.py b/tally/webhooks.py
+index 7683748..b89dfca 100644
+--- a/tally/webhooks.py
++++ b/tally/webhooks.py
+@@ -18,12 +18,18 @@ MAX_ATTEMPTS = 5
+ BASE_DELAY_SECONDS = 10
+ 
+ 
++def receivers(directory: Directory, owners: set[str]) -> list[tuple[str, str]]:
++    """(owner, url) for each owner that has a webhook, in a stable order."""
++    return [(o, directory.webhooks[o]) for o in sorted(owners) if directory.webhooks.get(o)]
++
++
+ def enqueue(conn, directory: Directory, owners: set[str], event_type: str, data: dict, now: datetime) -> int:
++    return enqueue_for(conn, receivers(directory, owners), event_type, data, now)
++
++
++def enqueue_for(conn, targets: list[tuple[str, str]], event_type: str, data: dict, now: datetime) -> int:
+     count = 0
+-    for owner in sorted(owners):
+-        url = directory.webhooks.get(owner)
+-        if not url:
+-            continue
++    for owner, url in targets:
+         conn.execute(
+             "INSERT INTO webhook_deliveries (owner, url, event_type, payload, next_attempt_at, created_at) "
+             "VALUES (%s, %s, %s, %s, %s, %s)",

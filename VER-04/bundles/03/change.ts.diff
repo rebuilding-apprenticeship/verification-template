@@ -1,0 +1,13 @@
+diff --git a/src/statements.ts b/src/statements.ts
+index c60b198..ec1dec4 100644
+--- a/src/statements.ts
++++ b/src/statements.ts
+@@ -19,7 +19,7 @@ export async function buildStatement(conn: Queryable, account: any, start: Date,
+       FROM ledger_entries e
+       JOIN transfers t ON t.id = e.transfer_id
+      WHERE e.account_id = $1 AND e.created_at >= $2 AND e.created_at < $3
+-     ORDER BY e.created_at, e.id
++     ORDER BY e.created_at DESC, e.id DESC
+     `,
+     [account.id, start, end],
+   );

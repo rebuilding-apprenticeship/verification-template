@@ -1,0 +1,94 @@
+tally CI · build #412 · feature/mobile-amounts · 32c96f9 "Accept whole-number floats from the mobile app (100.0 for 100)" (priya-n)
+runner ubuntu-24.04 · GitHub Actions 2.321.0 · job: test-ts
+
+09:07:00.000  == Initialize containers
+09:07:00.400  docker create postgres:16 (service postgres, -p 5433:5432)
+09:07:01.000  docker create redis:7 (service redis, -p 6380:6379)
+09:07:03.900  service postgres: healthy
+09:07:04.100  service redis: healthy
+09:07:04.600  == Checkout
+09:07:05.700  HEAD is now at 32c96f9 Accept whole-number floats from the mobile app (100.0 for 100)
+09:07:06.100  == Set up Node 22.11.0
+09:07:08.900  $ npm ci --prefix tally/ts
+09:07:13.000  added 66 packages, and audited 67 packages in 4s
+09:07:13.300  == Test
+09:07:13.400  $ cd tally/ts && npm test
+✔ create account (245.475958ms)
+✔ create account needs a token (2.144167ms)
+✔ unknown currency rejected (1.636625ms)
+✔ users cannot give themselves an overdraft (1.3245ms)
+✔ transfer moves money (37.510792ms)
+✔ transfer rejects insufficient funds (5.891125ms)
+✔ transfer currency mismatch (5.136542ms)
+✔ transfer is idempotent (10.272583ms)
+✔ cannot read someone else's balance (2.03875ms)
+✔ refund (24.07775ms)
+✔ refund cannot exceed transfer (5.859708ms)
+✔ statement totals (6.8695ms)
+✔ statement today (22.887292ms)
+✔ statement rejects backwards range (2.203875ms)
+✔ concurrent transfers cannot overdraw (182.994291ms)
+▶ parseAmount
+  ✔ rejects 0 (0.568167ms)
+  ✔ rejects -1 (0.053334ms)
+  ✖ rejects 1.5 (0.4925ms)
+  ✔ rejects "100" (0.429417ms)
+  ✔ rejects null (0.06775ms)
+  ✔ rejects true (0.046041ms)
+  ✔ rejects 1000000000001 (0.050958ms)
+  ✔ accepts 1 (0.077458ms)
+  ✔ accepts 250 (0.060459ms)
+  ✔ accepts 1000000000000 (0.074625ms)
+✖ parseAmount (2.683166ms)
+▶ formatAmount
+  ✔ 1234 USD -> 12.34 (0.128083ms)
+  ✔ 5 EUR -> 0.05 (0.039625ms)
+  ✔ -1234 GBP -> -12.34 (0.041375ms)
+  ✔ 1234 JPY -> 1234 (0.03925ms)
+  ✔ 1234 KWD -> 1.234 (0.029542ms)
+  ✔ 7 KWD -> 0.007 (0.041875ms)
+  ✔ unknown currency (0.055208ms)
+✔ formatAmount (0.510458ms)
+✔ splitRefund even (0.389042ms)
+✔ createTransfer posts to ledger (1.155ms)
+✔ insufficient funds (0.325459ms)
+✔ transfer sends webhook (0.194875ms)
+✔ cannot transfer from someone else's account (0.141375ms)
+✔ balance cache invalidated after transfer (0.211083ms)
+✔ nightly statements generated once (133.527625ms)
+2026-10-02T09:07:14.466Z WARNING tally.webhooks webhook 1 to http://127.0.0.1:62435/hooks failed (attempt 1), retrying: HTTP 500
+✔ failed webhook is retried later (12.610333ms)
+✔ background worker delivers webhooks (516.454083ms)
+ℹ tests 41
+ℹ suites 2
+ℹ pass 40
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2999.38225
+
+✖ failing tests:
+
+test at tests/money.test.ts:9:5
+✖ rejects 1.5 (0.4925ms)
+  AssertionError [ERR_ASSERTION]: Missing expected exception.
+      at TestContext.<anonymous> (file:///home/runner/work/tally/tally/tests/money.test.ts:10:14)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Suite.processPendingSubtests (node:internal/test_runner/test:974:18)
+      at Test.postRun (node:internal/test_runner/test:1542:19)
+      at Test.run (node:internal/test_runner/test:1467:12)
+      at async Suite.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: undefined,
+    operator: 'throws',
+    diff: 'simple'
+  }
+09:07:16.440  Error: Process completed with exit code 1.
+09:07:16.740  == Stop containers
+09:07:16.740  service postgres log (last lines):
+    2026-10-02 09:07:00.400 UTC [1] LOG:  starting PostgreSQL 16.6 (Debian 16.6-1.pgdg120+1) on x86_64-pc-linux-gnu
+    2026-10-02 09:07:03.300 UTC [1] LOG:  database system is ready to accept connections
+09:07:17.640  docker rm --force postgres redis

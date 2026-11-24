@@ -1,0 +1,126 @@
+diff --git a/tally/app.py b/tally/app.py
+index 3c40e50..ae639ac 100644
+--- a/tally/app.py
++++ b/tally/app.py
+@@ -16,6 +16,7 @@ from . import accounts, clock, config, db, idempotency, ledger, refunds, transfe
+ from .auth import Directory, Principal, require_owner
+ from .cache import BalanceCache, RateLimiter
+ from .errors import ApiError, bad_request
++from .money import format_amount
+ from .statements import build_statement
+ 
+ log = logging.getLogger("tally.api")
+@@ -98,7 +99,13 @@ def create_app(settings: config.Settings | None = None) -> FastAPI:
+             if balance is None:
+                 balance = ledger.balance(conn, account_id)
+                 cache.put(account_id, balance)
+-        return {"account_id": account_id, "currency": account["currency"], "balance": balance, "as_of": clock.iso(clock.now())}
++        return {
++            "account_id": account_id,
++            "currency": account["currency"],
++            "balance": balance,
++            "balance_display": format_amount(balance, account["currency"]),
++            "as_of": clock.iso(clock.now()),
++        }
+ 
+     @app.get("/accounts/{account_id}/statement")
+     def get_statement(account_id: str, request: Request, who: Principal = Depends(principal)):
+diff --git a/tally/statements.py b/tally/statements.py
+index 9b3a51e..2798fd1 100644
+--- a/tally/statements.py
++++ b/tally/statements.py
+@@ -5,6 +5,16 @@ from __future__ import annotations
+ from datetime import datetime
+ 
+ from . import clock
++from .money import minor_units
++
++
++def display(amount: int, currency: str) -> str:
++    """An amount in major units, as people read it: 1234 USD is "12.34", 1234 JPY is "1234"."""
++    places = minor_units(currency)
++    if places == 0:
++        return str(amount)
++    whole, frac = divmod(amount, 10**places)
++    return f"{whole}.{frac:0{places}d}"
+ 
+ 
+ def build_statement(conn, account: dict, start: datetime, end: datetime) -> dict:
+@@ -38,6 +48,7 @@ def build_statement(conn, account: dict, start: datetime, end: datetime) -> dict
+             "transfer_id": r["transfer_id"],
+             "kind": r["kind"],
+             "amount": amount,
++            "amount_display": display(amount, account["currency"]),
+             "counterparty": r["counterparty"],
+             "reference": r["reference"],
+             "created_at": clock.iso(r["created_at"]),
+@@ -50,6 +61,8 @@ def build_statement(conn, account: dict, start: datetime, end: datetime) -> dict
+         "to": clock.iso(end),
+         "opening_balance": int(opening),
+         "closing_balance": running,
++        "opening_balance_display": display(int(opening), account["currency"]),
++        "closing_balance_display": display(running, account["currency"]),
+         "total_in": total_in,
+         "total_out": total_out,
+         "entries": entries,
+diff --git a/tally/transfers.py b/tally/transfers.py
+index 1e3f998..5ef32bd 100644
+--- a/tally/transfers.py
++++ b/tally/transfers.py
+@@ -7,9 +7,15 @@ from datetime import datetime
+ from . import ledger, webhooks
+ from .auth import Directory, Principal, require_owner
+ from .errors import bad_request, not_found, unprocessable
+-from .money import parse_amount
++from .money import minor_units, parse_amount
+ 
+ MAX_REFERENCE = 140
++MAX_TRANSFER_MAJOR = 1_000_000  # compliance: no single transfer above one million in major units
++
++
++def transfer_limit(currency: str) -> int:
++    """The largest single transfer allowed, in minor units of `currency`."""
++    return MAX_TRANSFER_MAJOR * 100
+ 
+ 
+ def create_transfer(conn, principal: Principal, payload: dict, now: datetime, directory: Directory) -> dict:
+@@ -32,6 +38,8 @@ def create_transfer(conn, principal: Principal, payload: dict, now: datetime, di
+         raise not_found("account_not_found", f"no account {to_id}")
+     if source["currency"] != dest["currency"] or payload.get("currency", source["currency"]) != source["currency"]:
+         raise bad_request("currency_mismatch", "both accounts and the transfer must use the same currency")
++    if amount > transfer_limit(source["currency"]):
++        raise unprocessable("limit_exceeded", f"a single transfer can move at most {MAX_TRANSFER_MAJOR:,} {source['currency']}")
+ 
+     if ledger.balance(conn, from_id) - amount < -source["overdraft_limit"]:
+         raise unprocessable("insufficient_funds", "the source account doesn't have enough money")
+diff --git b/tests/test_display_amounts.py b/tests/test_display_amounts.py
+new file mode 100644
+index 0000000..22e98f6
+--- /dev/null
++++ b/tests/test_display_amounts.py
+@@ -0,0 +1,25 @@
++"""Display amounts and the per-transfer limit."""
++
++from tests.conftest import auth
++
++
++def test_balance_display(client, make_account, fund):
++    a = make_account("alice-token")
++    fund(a, 1234)
++    assert client.get(f"/accounts/{a}/balance", headers=auth("alice-token")).json()["balance_display"] == "12.34"
++
++
++def test_jpy_has_no_decimals(client, make_account, fund):
++    a = make_account("alice-token", "JPY")
++    fund(a, 500, "JPY")
++    s = client.get(f"/accounts/{a}/statement", headers=auth("alice-token")).json()
++    assert s["entries"][0]["amount_display"] == "500"
++    assert s["closing_balance_display"] == "500"
++
++
++def test_transfer_over_the_limit_rejected(client, make_account, treasury):
++    b = make_account("bob-token")
++    r = client.post("/transfers", headers=auth("admin-token"),
++                    json={"from_account": treasury["USD"], "to_account": b, "amount": 100_000_001})
++    assert r.status_code == 422
++    assert r.json()["error"]["code"] == "limit_exceeded"

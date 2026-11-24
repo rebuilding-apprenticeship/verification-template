@@ -1,0 +1,135 @@
+diff --git a/src/app.ts b/src/app.ts
+index 3c6055e..a5f430d 100644
+--- a/src/app.ts
++++ b/src/app.ts
+@@ -14,6 +14,7 @@ import { ApiError, badRequest } from "./errors.ts";
+ import * as idempotency from "./idempotency.ts";
+ import { ledger } from "./ledger.ts";
+ import { logger } from "./log.ts";
++import { formatAmount } from "./money.ts";
+ import * as refunds from "./refunds.ts";
+ import { buildStatement } from "./statements.ts";
+ import * as transfers from "./transfers.ts";
+@@ -109,7 +110,13 @@ export async function createApp(settings: config.Settings = config.load()): Prom
+       balance = await ledger.balance(pool, accountId);
+       await cache.put(accountId, balance);
+     }
+-    return { account_id: accountId, currency: account.currency, balance, as_of: clock.iso(clock.now()) };
++    return {
++      account_id: accountId,
++      currency: account.currency,
++      balance,
++      balance_display: formatAmount(balance, account.currency),
++      as_of: clock.iso(clock.now()),
++    };
+   });
+ 
+   app.get<{ Params: { id: string }; Querystring: Record<string, string> }>("/accounts/:id/statement", async (request) => {
+diff --git a/src/statements.ts b/src/statements.ts
+index c60b198..bbff4e3 100644
+--- a/src/statements.ts
++++ b/src/statements.ts
+@@ -2,6 +2,16 @@
+ 
+ import * as clock from "./clock.ts";
+ import type { Queryable } from "./db.ts";
++import { minorUnits } from "./money.ts";
++
++/** An amount in major units, as people read it: 1234 USD is "12.34", 1234 JPY is "1234". */
++export function display(amount: number, currency: string): string {
++  const places = minorUnits(currency);
++  if (places === 0) return String(amount);
++  const whole = Math.floor(amount / 10 ** places);
++  const frac = amount - whole * 10 ** places;
++  return `${whole}.${String(frac).padStart(places, "0")}`;
++}
+ 
+ export async function buildStatement(conn: Queryable, account: any, start: Date, end: Date) {
+   const opening = Number(
+@@ -38,6 +48,7 @@ export async function buildStatement(conn: Queryable, account: any, start: Date,
+       transfer_id: r.transfer_id,
+       kind: r.kind,
+       amount,
++      amount_display: display(amount, account.currency),
+       counterparty: r.counterparty,
+       reference: r.reference,
+       created_at: clock.iso(r.created_at),
+@@ -51,6 +62,8 @@ export async function buildStatement(conn: Queryable, account: any, start: Date,
+     to: clock.iso(end),
+     opening_balance: opening,
+     closing_balance: running,
++    opening_balance_display: display(opening, account.currency),
++    closing_balance_display: display(running, account.currency),
+     total_in: totalIn,
+     total_out: totalOut,
+     entries,
+diff --git a/src/transfers.ts b/src/transfers.ts
+index 4e75a0f..64bd100 100644
+--- a/src/transfers.ts
++++ b/src/transfers.ts
+@@ -4,10 +4,16 @@ import { requireOwner, type Directory, type Principal } from "./auth.ts";
+ import type { Queryable } from "./db.ts";
+ import { badRequest, notFound, unprocessable } from "./errors.ts";
+ import { ledger } from "./ledger.ts";
+-import { parseAmount } from "./money.ts";
++import { minorUnits, parseAmount } from "./money.ts";
+ import { webhooks } from "./webhooks.ts";
+ 
+ export const MAX_REFERENCE = 140;
++export const MAX_TRANSFER_MAJOR = 1_000_000; // compliance: no single transfer above one million in major units
++
++/** The largest single transfer allowed, in minor units of `currency`. */
++export function transferLimit(currency: string): number {
++  return MAX_TRANSFER_MAJOR * 100;
++}
+ 
+ export async function createTransfer(conn: Queryable, principal: Principal, payload: any, now: Date, directory: Directory) {
+   const fromId = payload.from_account;
+@@ -32,6 +38,9 @@ export async function createTransfer(conn: Queryable, principal: Principal, payl
+   if (source.currency !== dest.currency || currency !== source.currency) {
+     throw badRequest("currency_mismatch", "both accounts and the transfer must use the same currency");
+   }
++  if (amount > transferLimit(source.currency)) {
++    throw unprocessable("limit_exceeded", `a single transfer can move at most ${MAX_TRANSFER_MAJOR.toLocaleString("en-US")} ${source.currency}`);
++  }
+ 
+   if ((await ledger.balance(conn, fromId)) - amount < -source.overdraft_limit) {
+     throw unprocessable("insufficient_funds", "the source account doesn't have enough money");
+diff --git b/tests/displayAmounts.test.ts b/tests/displayAmounts.test.ts
+new file mode 100644
+index 0000000..b94ac8f
+--- /dev/null
++++ b/tests/displayAmounts.test.ts
+@@ -0,0 +1,32 @@
++// Display amounts and the per-transfer limit.
++
++import { it } from "node:test";
++import assert from "node:assert/strict";
++
++import { useTally } from "./helpers.ts";
++
++const t = useTally();
++
++it("balance display", async () => {
++  const a = await t.makeAccount("alice-token");
++  await t.fund(a, 1234);
++  assert.equal((await t.request("GET", `/accounts/${a}/balance`, { token: "alice-token" })).body.balance_display, "12.34");
++});
++
++it("JPY has no decimals", async () => {
++  const a = await t.makeAccount("alice-token", "JPY");
++  await t.fund(a, 500, "JPY");
++  const s = (await t.request("GET", `/accounts/${a}/statement`, { token: "alice-token" })).body;
++  assert.equal(s.entries[0].amount_display, "500");
++  assert.equal(s.closing_balance_display, "500");
++});
++
++it("transfer over the limit rejected", async () => {
++  const b = await t.makeAccount("bob-token");
++  const treasury = await t.makeAccount("admin-token", "USD", "Big treasury", { overdraft_limit: 10 ** 11 });
++  const r = await t.request("POST", "/transfers", {
++    token: "admin-token", json: { from_account: treasury, to_account: b, amount: 100_000_001 },
++  });
++  assert.equal(r.status, 422);
++  assert.equal(r.body.error.code, "limit_exceeded");
++});

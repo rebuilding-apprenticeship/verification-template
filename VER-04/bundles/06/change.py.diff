@@ -1,0 +1,127 @@
+diff --git a/tally/webhooks.py b/tally/webhooks.py
+index 7683748..d586800 100644
+--- a/tally/webhooks.py
++++ b/tally/webhooks.py
+@@ -4,6 +4,7 @@ the worker delivers them, retrying with exponential backoff."""
+ from __future__ import annotations
+ 
+ import logging
++from concurrent.futures import ThreadPoolExecutor
+ from datetime import datetime, timedelta
+ 
+ import httpx
+@@ -16,6 +17,7 @@ log = logging.getLogger("tally.webhooks")
+ 
+ MAX_ATTEMPTS = 5
+ BASE_DELAY_SECONDS = 10
++PARALLEL = 4  # deliveries in flight at once
+ 
+ 
+ def enqueue(conn, directory: Directory, owners: set[str], event_type: str, data: dict, now: datetime) -> int:
+@@ -39,7 +41,7 @@ def backoff(attempts: int) -> timedelta:
+ 
+ 
+ def deliver_due(pool, now: datetime, timeout: float, limit: int = 50) -> dict[str, int]:
+-    """Try every pending delivery that is due. Returns counts of what happened."""
++    """Try every pending delivery that is due, four at a time. Returns counts of what happened."""
+     counts = {"delivered": 0, "retried": 0, "failed": 0}
+     with pool.connection() as conn:
+         due = conn.execute(
+@@ -47,36 +49,39 @@ def deliver_due(pool, now: datetime, timeout: float, limit: int = 50) -> dict[st
+             "WHERE status = 'pending' AND next_attempt_at <= %s ORDER BY id LIMIT %s",
+             (now, limit),
+         ).fetchall()
+-    with httpx.Client(timeout=timeout) as http:
+-        for d in due:
+-            error = None
+-            try:
+-                r = http.post(d["url"], json=d["payload"], headers={"X-Tally-Event": d["event_type"], "X-Tally-Delivery": str(d["id"])})
+-                if r.status_code >= 300:
+-                    error = f"HTTP {r.status_code}"
+-            except httpx.HTTPError as e:
+-                error = f"{type(e).__name__}: {e}"
+-            with pool.connection() as conn:
+-                if error is None:
+-                    conn.execute(
+-                        "UPDATE webhook_deliveries SET status = 'delivered', attempts = attempts + 1, delivered_at = %s, last_error = NULL WHERE id = %s",
+-                        (clock.now(), d["id"]),
+-                    )
+-                    counts["delivered"] += 1
+-                    continue
+-                attempts = d["attempts"] + 1
+-                if attempts >= MAX_ATTEMPTS:
+-                    conn.execute(
+-                        "UPDATE webhook_deliveries SET status = 'failed', attempts = %s, last_error = %s WHERE id = %s",
+-                        (attempts, error, d["id"]),
+-                    )
+-                    counts["failed"] += 1
+-                    log.error("webhook %s to %s failed for good after %s attempts: %s", d["id"], d["url"], attempts, error)
+-                else:
+-                    conn.execute(
+-                        "UPDATE webhook_deliveries SET attempts = %s, last_error = %s, next_attempt_at = %s WHERE id = %s",
+-                        (attempts, error, now + backoff(attempts), d["id"]),
+-                    )
+-                    counts["retried"] += 1
+-                    log.warning("webhook %s to %s failed (attempt %s), retrying: %s", d["id"], d["url"], attempts, error)
++    with httpx.Client(timeout=timeout) as http, ThreadPoolExecutor(max_workers=PARALLEL) as workers:
++        for outcome in workers.map(lambda d: _deliver(pool, http, d, now), due):
++            counts[outcome] += 1
+     return counts
++
++
++def _deliver(pool, http: httpx.Client, d: dict, now: datetime) -> str:
++    """One delivery attempt, recorded. Returns "delivered", "retried" or "failed"."""
++    error = None
++    try:
++        r = http.post(d["url"], json=d["payload"], headers={"X-Tally-Event": d["event_type"], "X-Tally-Delivery": str(d["id"])})
++        if r.status_code >= 300:
++            error = f"HTTP {r.status_code}"
++    except httpx.HTTPError as e:
++        error = f"{type(e).__name__}: {e}"
++    with pool.connection() as conn:
++        if error is None:
++            conn.execute(
++                "UPDATE webhook_deliveries SET status = 'delivered', attempts = attempts + 1, delivered_at = %s, last_error = NULL WHERE id = %s",
++                (clock.now(), d["id"]),
++            )
++            return "delivered"
++        attempts = d["attempts"] + 1
++        if attempts >= MAX_ATTEMPTS:
++            conn.execute(
++                "UPDATE webhook_deliveries SET status = 'failed', attempts = %s, last_error = %s WHERE id = %s",
++                (attempts, error, d["id"]),
++            )
++            log.error("webhook %s to %s failed for good after %s attempts: %s", d["id"], d["url"], attempts, error)
++            return "failed"
++        conn.execute(
++            "UPDATE webhook_deliveries SET attempts = %s, last_error = %s, next_attempt_at = %s WHERE id = %s",
++            (attempts, error, now + backoff(attempts), d["id"]),
++        )
++        log.warning("webhook %s to %s failed (attempt %s), retrying: %s", d["id"], d["url"], attempts, error)
++        return "retried"
+diff --git a/tests/test_worker.py b/tests/test_worker.py
+index cb3e55b..8c201ca 100644
+--- a/tests/test_worker.py
++++ b/tests/test_worker.py
+@@ -45,6 +45,21 @@ def test_failed_webhook_is_retried_later(settings, client, make_account, fund, w
+     assert row["status"] == "delivered"
+ 
+ 
++def test_parallel_delivery_delivers_everything(settings, make_account, fund, webhook_receiver):
++    a = make_account("hooked-token")
++    before = len(webhook_receiver.received)
++    for amount in (1, 2, 3, 4, 5, 6):
++        fund(a, amount)
++    pool = tally_db.make_pool(settings.database_url, max_size=4)
++    try:
++        summary = worker.run_once(pool, settings)
++    finally:
++        pool.close()
++    assert summary["delivered"] >= 6
++    amounts = [r["body"]["data"]["amount"] for r in webhook_receiver.received[before:]]
++    assert amounts == [1, 2, 3, 4, 5, 6]
++
++
+ def test_background_worker_delivers_webhooks(settings, make_account, fund, webhook_receiver):
+     pool = tally_db.make_pool(settings.database_url, max_size=2)
+     stop = threading.Event()

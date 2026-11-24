@@ -1,0 +1,35 @@
+{
+  "build": 431,
+  "branch": "test/no-cache-in-tests",
+  "commit": {
+    "sha": "2360ad2",
+    "message": "Tests: switch off the balance cache so tests never read stale balances",
+    "author": "lee-m"
+  },
+  "previous_green": {
+    "build": 428,
+    "branch": "main"
+  },
+  "runner": {
+    "image": "ubuntu-24.04",
+    "runner": "GitHub Actions 2.321.0",
+    "python": "3.12.8",
+    "node": "22.11.0",
+    "uv": "0.5.11",
+    "postgres": "16.6",
+    "redis": "7.4.1"
+  },
+  "services": {
+    "postgres": {
+      "image": "postgres:16",
+      "port": 5433,
+      "health_check": "pg_isready, every 2 s"
+    },
+    "redis": {
+      "image": "redis:7",
+      "port": 6380,
+      "health_check": "redis-cli ping, every 2 s"
+    }
+  },
+  "concurrent_jobs_on_runner": 1
+}

@@ -1,0 +1,8 @@
+{
+  "tokens": {
+    "alice-token": {"owner": "alice", "role": "user"},
+    "bob-token": {"owner": "bob", "role": "user"},
+    "admin-token": {"owner": "ops", "role": "admin"}
+  },
+  "webhooks": {}
+}

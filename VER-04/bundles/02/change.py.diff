@@ -1,0 +1,15 @@
+diff --git a/tally/ledger.py b/tally/ledger.py
+index fd56873..09e3176 100644
+--- a/tally/ledger.py
++++ b/tally/ledger.py
+@@ -22,9 +22,7 @@ def lock_accounts(conn, *account_ids: str) -> dict[str, dict]:
+ 
+ 
+ def balance(conn, account_id: str) -> int:
+-    row = conn.execute(
+-        "SELECT COALESCE(SUM(amount), 0) AS balance FROM ledger_entries WHERE account_id = %s", (account_id,)
+-    ).fetchone()
++    row = conn.execute("SELECT SUM(amount) AS balance FROM ledger_entries WHERE account_id = %s", (account_id,)).fetchone()
+     return int(row["balance"])
+ 
+ 
