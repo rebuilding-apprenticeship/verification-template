@@ -10,3 +10,6 @@ VER-09/runs/server.pid
 VER-09/runs/seed.json
 VER-10/rehearsal/*.tmp
 VER-09/runs/tokens.json
+
+# macOS Finder files
+.DS_Store
