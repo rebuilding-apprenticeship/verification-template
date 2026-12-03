@@ -21,7 +21,7 @@ RUNS = 5
 
 
 def trees(ex: str) -> dict:
-    return json.loads((REPO / "checks" / ex.lower().replace("-", "") / "trees.json").read_text())
+    return json.loads((REPO / "course" / "checks" / ex.lower().replace("-", "") / "trees.json").read_text())
 
 
 def slots(ex: str) -> list[str]:

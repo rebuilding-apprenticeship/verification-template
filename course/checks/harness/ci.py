@@ -12,15 +12,15 @@ import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[2]
+REPO = Path(__file__).resolve().parents[3]  # course/checks/harness/ -> the repository
 
 
 def run(ex: str) -> tuple[int, int, int]:
     report = REPO / f".ci-{ex}.xml"
-    d = REPO / "checks" / ex.lower().replace("-", "")
+    d = REPO / "course" / "checks" / ex.lower().replace("-", "")
     if not d.is_dir():
         return (0, 0, 0)
-    subprocess.run([sys.executable, "-m", "pytest", str(d), f"--junitxml={report}"], cwd=REPO / "checks")
+    subprocess.run([sys.executable, "-m", "pytest", str(d), f"--junitxml={report}"], cwd=REPO / "course" / "checks")
     root = ET.parse(report).getroot()
     suite = root if root.tag == "testsuite" else root.find("testsuite")
     total = int(suite.get("tests", 0))

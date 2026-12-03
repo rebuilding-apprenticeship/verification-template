@@ -1,9 +1,9 @@
 """Helpers behind `python run.py tally`, `python run.py test`, `python run.py run` and VER-03's `python run.py start`.
 
-    python tools/ver.py serve --variant py
-    python tools/ver.py test --variant py [paths…]
-    python tools/ver.py run VER-03 --pr 1 [paths…]
-    python tools/ver.py materialise --variant py
+    python course/tools/ver.py serve --variant py
+    python course/tools/ver.py test --variant py [paths…]
+    python course/tools/ver.py run VER-03 --pr 1 [paths…]
+    python course/tools/ver.py materialise --variant py
 """
 
 from __future__ import annotations

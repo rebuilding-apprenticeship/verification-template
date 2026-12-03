@@ -30,7 +30,7 @@ Test what the docstring promises, and only that. If you find yourself asserting 
 
 Run your tests against tally's implementation with `python run.py run VER-02`. Leave `subject.py` / `subject.ts` alone: they let the checks swap in other implementations.
 
-**The five sealed implementations** live in `checks/ver02/variants.sealed`, compressed so they don't turn up when you search the repository. The checks unpack them into a temporary directory and run your tests against each, as V1 to V5. Don't decode the file. The exercise is to work out, from which of your tests fail, what each one does wrong. That's the skill.
+**The five sealed implementations** live in `course/checks/ver02/variants.sealed`, compressed so they don't turn up when you search the repository. The checks unpack them into a temporary directory and run your tests against each, as V1 to V5. Don't decode the file. The exercise is to work out, from which of your tests fail, what each one does wrong. That's the skill.
 
 ## Deliverables
 

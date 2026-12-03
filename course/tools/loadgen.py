@@ -1,7 +1,7 @@
 """A small open-model load generator, for VER-09 (k6 isn't needed).
 
     python run.py run VER-09 load --rate 100 --duration 120
-    uv run --project checks python tools/loadgen.py --url http://127.0.0.1:8080 --scenario VER-09/load/scenario.py \
+    uv run --project course/checks python course/tools/loadgen.py --url http://127.0.0.1:8080 --scenario VER-09/load/scenario.py \
         --rate 100 --duration 120 [--database-url …] [--pid-file …] [--out run.json]
 
 Open model: request i is due at start + i / rate, whether or not earlier requests have finished,
@@ -61,7 +61,7 @@ def load_scenario(path: Path):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     if not hasattr(mod, "next_request"):
-        raise SystemExit(f"{path} must define next_request(i, ctx). See the docstring at the top of tools/loadgen.py.")
+        raise SystemExit(f"{path} must define next_request(i, ctx). See the docstring at the top of course/tools/loadgen.py.")
     return mod
 
 

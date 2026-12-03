@@ -50,7 +50,7 @@ def _learner_tests(variant: str) -> tuple[tally.Build, dict[int, list[str]], tal
     if not files:
         pytest.fail(
             f"No tests found in tally/{variant}/tests/learner/ (looked for {pattern}).\n"
-            "Expected: your three tests there, one or more files. See briefs/VER-01.md.",
+            "Expected: your three tests there, one or more files. See course/briefs/VER-01.md.",
             pytrace=False,
         )
     run = tally.run_suite(build, files)

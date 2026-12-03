@@ -44,7 +44,7 @@ Run `python run.py check VER-01`. The checks:
 2. find "My three tests" and a reflection of at most 200 words;
 3. find tests for at least three different claims (not 5 or 12), each labelled with its claim;
 4. run them against tally three times: they must pass every time;
-5. for each claim you tested, build a deliberately broken tally in which that claim is false, and run that claim's tests on it: at least one must fail. These broken builds are sealed in `checks/ver01/mutants.sealed`. Don't decode it: knowing what's broken turns this into a different exercise.
+5. for each claim you tested, build a deliberately broken tally in which that claim is false, and run that claim's tests on it: at least one must fail. These broken builds are sealed in `course/checks/ver01/mutants.sealed`. Don't decode it: knowing what's broken turns this into a different exercise.
 
 ## What they can't judge
 

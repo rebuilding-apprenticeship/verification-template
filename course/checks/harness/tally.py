@@ -32,7 +32,7 @@ import redis
 from psycopg import sql
 from psycopg.rows import dict_row
 
-REPO = Path(__file__).resolve().parents[2]
+REPO = Path(__file__).resolve().parents[3]  # course/checks/harness/ -> the repository
 TALLY = REPO / "tally"
 PG_ADMIN = os.environ.get("TALLY_TEST_POSTGRES", "postgresql://postgres:postgres@localhost:5432/postgres")
 REDIS_URL = os.environ.get("TALLY_TEST_REDIS", "redis://localhost:6379/0")

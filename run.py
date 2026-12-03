@@ -1,7 +1,7 @@
 """Verification (VER): every command for this repository. Run `python run.py` to see them.
 
 Works the same on macOS, Linux and Windows. Needs Python 3.11+ to start; the checks' own tools
-are installed by uv (`python run.py setup`). Most commands are carried out by tools/ver.py.
+are installed by uv (`python run.py setup`). Most commands are carried out by course/tools/ver.py.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent
+COURSE = REPO / "course"  # the programme's briefs, checks and tools
 TRACK = "VER"
 
 # Postgres and Redis: the ones in your codespace, or the ones you installed (README.md, "Setup").
@@ -94,7 +95,7 @@ def call(cmd: list[str], cwd: Path = REPO, env: dict | None = None) -> int:
 
 def in_checks(*args: str, cwd: Path = REPO) -> int:
     """Run a command with the checks' Python environment."""
-    return call([uv(), "run", "--project", str(REPO / "checks"), "--quiet", *args], cwd=cwd)
+    return call([uv(), "run", "--project", str(COURSE / "checks"), "--quiet", *args], cwd=cwd)
 
 
 def git(*args: str, check: bool = True) -> str:
@@ -118,8 +119,8 @@ def exercise(args: list[str]) -> tuple[str, list[str]]:
         if not re.fullmatch(rf"{TRACK.lower()}-\d\d", branch):
             sys.exit(f"Say which exercise, e.g. python run.py check {TRACK}-01 (you're on branch '{branch}').")
         ex, rest = branch.upper(), args
-    if not (REPO / "briefs" / f"{ex}.md").exists():
-        sys.exit(f"No exercise called {ex}. See briefs/.")
+    if not (COURSE / "briefs" / f"{ex}.md").exists():
+        sys.exit(f"No exercise called {ex}. See course/briefs/.")
     return ex, rest
 
 
@@ -129,11 +130,11 @@ def started() -> list[str]:
 
 
 def checks_dir(ex: str) -> Path:
-    return REPO / "checks" / ex.lower().replace("-", "")
+    return COURSE / "checks" / ex.lower().replace("-", "")
 
 
 def ver(*args: str) -> int:
-    return in_checks("python", "tools/ver.py", *args)
+    return in_checks("python", "course/tools/ver.py", *args)
 
 
 def option(args: list[str], name: str) -> tuple[str, list[str]]:
@@ -150,7 +151,7 @@ def option(args: list[str], name: str) -> tuple[str, list[str]]:
 
 
 def cmd_setup(args: list[str]) -> int:
-    for project in ("checks", "tally/py"):
+    for project in ("course/checks", "tally/py"):
         if call([uv(), "sync", "--project", project, "--quiet"]) != 0:
             return fail(f"Installing {project}'s tools failed. Run `python run.py doctor` to see what's missing.")
     npm = shutil.which("npm")
@@ -207,10 +208,10 @@ def cmd_start(args: list[str]) -> int:
             say(f"Created {dest.relative_to(REPO).as_posix()}")
     if ex == "VER-01":
         (REPO / "tally" / variant / "tests" / "learner").mkdir(parents=True, exist_ok=True)
-        say(f"Your three tests go in tally/{variant}/tests/learner/ (see briefs/VER-01.md).")
+        say(f"Your three tests go in tally/{variant}/tests/learner/ (see course/briefs/VER-01.md).")
     if ex == "VER-12":
         say(f"The clock started at {gate.read_text().split()[1]}. Save your first plan at 30 minutes: python run.py run VER-12 save-plan")
-    say(f"\nVariant: {variant}\nBrief:   briefs/{ex}.md\nWhen you're ready: python run.py check {ex}")
+    say(f"\nVariant: {variant}\nBrief:   course/briefs/{ex}.md\nWhen you're ready: python run.py check {ex}")
     return 0
 
 
@@ -257,7 +258,7 @@ def cmd_check_all(args: list[str]) -> int:
 
 
 def cmd_check_ci(args: list[str]) -> int:
-    return in_checks("python", "checks/harness/ci.py")
+    return in_checks("python", "course/checks/harness/ci.py")
 
 
 def cmd_hooks(args: list[str]) -> int:
@@ -321,7 +322,7 @@ def cmd_doctor(args: list[str]) -> int:
     row(sys.version_info >= (3, 11), f"Python {sys.version.split()[0]}", "Install Python 3.11 or newer.")
     row(shutil.which("git") is not None, "git", "Install git: https://git-scm.com/downloads")
     row(shutil.which("uv") is not None, "uv", "Install uv: https://docs.astral.sh/uv/getting-started/installation/")
-    synced = (REPO / "checks" / ".venv").exists()
+    synced = (COURSE / "checks" / ".venv").exists()
     row(synced, "the checks' tools are installed", "Run: python run.py setup")
     major = version(["node", "--version"], r"v(\d+)") if shutil.which("node") else None
     row(major is not None and major >= 22 or (None if "ts" not in variants else False),
@@ -333,7 +334,7 @@ def cmd_doctor(args: list[str]) -> int:
                  "redis.Redis.from_url(os.environ['TALLY_TEST_REDIS']).ping()\n")
         for name, line in (("Postgres", 1), ("Redis", 2)):
             code_ = "\n".join(probe.splitlines()[:1] + probe.splitlines()[line:line + 1])
-            res = subprocess.run([uv(), "run", "--project", "checks", "--quiet", "python", "-c", code_], cwd=REPO,
+            res = subprocess.run([uv(), "run", "--project", "course/checks", "--quiet", "python", "-c", code_], cwd=REPO,
                                  env={**os.environ, **SERVICES}, capture_output=True, text=True)
             url = SERVICES["TALLY_TEST_POSTGRES" if name == "Postgres" else "TALLY_TEST_REDIS"]
             err = (res.stderr.strip().splitlines() or [""])[-1][:160]

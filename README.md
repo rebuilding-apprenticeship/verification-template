@@ -41,6 +41,23 @@ python run.py check VER-01               # run the checks
 python run.py submit VER-01              # commit, push, and print the pull-request link
 ```
 
+## Where your work goes
+
+| Yours to write and edit | |
+|---|---|
+| `VER-01/test-levels.md`, `VER-03/pr-1/findings.yml` and the rest | your write-ups and findings, in each exercise's folder. `python run.py start` creates them from the templates next to them |
+| `tests/learner/` | your tests. VER-01's go in tally itself, `tally/<variant>/tests/learner/`; a hunt's go in its pull request's tree, `VER-03/pr-1/<variant>/tests/learner/` and so on. Each brief says where |
+| tests and scripts the brief asks for | in the exercise's folder, where the brief says (VER-02's tests are `VER-02/py/test_split_refund.py`, say) |
+
+| Leave alone | |
+|---|---|
+| `tally/` | the service under test. Read it, run it, test it; apart from VER-01's `tests/learner/`, don't change it |
+| the rest of each `VER-xx/` folder | the pull requests, CI logs and templates the exercise gives you. `python run.py start` builds each pull request's tree from tally and its diff |
+| `course/` | the programme's part: the briefs, the checks, and the tools behind `python run.py`. If something here looks wrong, ask; don't change it |
+| `run.py`, `.programme/` | the commands, and what `python run.py update` uses |
+
+`python run.py` on its own lists every command.
+
 ## Keeping up to date
 
 Now and then the programme fixes a check or clarifies a brief. `python run.py doctor` tells you when there's something new, and `python run.py update` brings it in: it changes only files you haven't touched, commits the update on `main`, and merges it into the branch you're on. Your code and write-ups are never changed; if a file you've edited also changed in the programme, it's left alone and listed. `python run.py update --dry-run` shows what it would do.
@@ -49,20 +66,20 @@ Now and then the programme fixes a check or clarifies a brief. `python run.py do
 
 | Week | Exercise | Brief |
 |---|---|---|
-| 5 | VER-01 · Where should this be tested? | [briefs/VER-01.md](briefs/VER-01.md) |
-| 5–6 | VER-02 · Write the test that breaks it | [briefs/VER-02.md](briefs/VER-02.md) |
-| 6 | VER-03 · Defect hunt I: D1–D2 | [briefs/VER-03.md](briefs/VER-03.md) |
-| 7 | VER-04 · Reading a CI failure | [briefs/VER-04.md](briefs/VER-04.md) |
-| 7–8 | VER-05 · Properties, not examples | [briefs/VER-05.md](briefs/VER-05.md) |
-| 8–9 | VER-06 · Tests that lie | [briefs/VER-06.md](briefs/VER-06.md) |
-| 9 | VER-07 · The flaky test | [briefs/VER-07.md](briefs/VER-07.md) |
-| 10–11 | VER-08 · Defect hunt II: D3 and concurrency | [briefs/VER-08.md](briefs/VER-08.md) |
+| 5 | VER-01 · Where should this be tested? | [course/briefs/VER-01.md](course/briefs/VER-01.md) |
+| 5–6 | VER-02 · Write the test that breaks it | [course/briefs/VER-02.md](course/briefs/VER-02.md) |
+| 6 | VER-03 · Defect hunt I: D1–D2 | [course/briefs/VER-03.md](course/briefs/VER-03.md) |
+| 7 | VER-04 · Reading a CI failure | [course/briefs/VER-04.md](course/briefs/VER-04.md) |
+| 7–8 | VER-05 · Properties, not examples | [course/briefs/VER-05.md](course/briefs/VER-05.md) |
+| 8–9 | VER-06 · Tests that lie | [course/briefs/VER-06.md](course/briefs/VER-06.md) |
+| 9 | VER-07 · The flaky test | [course/briefs/VER-07.md](course/briefs/VER-07.md) |
+| 10–11 | VER-08 · Defect hunt II: D3 and concurrency | [course/briefs/VER-08.md](course/briefs/VER-08.md) |
 
 VER-09 to VER-12 (load, a migration, an agent's pull request and the verification gate) are the advanced tier's, in a repository of their own.
 
 ## The rules, briefly
 
 - **AI is off for finding defects.** Nobody checks. The track exists to make you the person who can tell whether a change (often an agent's) is right, and using an agent to find the defects skips exactly that.
-- **Some material is sealed, and some isn't here at all.** The broken builds VER-01 uses and the five implementations VER-02 runs your tests against are in `checks/`, compressed so a search won't show them. Don't decode them. The clean builds behind each hunt, the planted-defect records and the reference answers aren't in this repository: checking a finding needs the clean build, and with it here the answers would be one `diff` away. Your checks do the half they can (does your test fail on what you were given?); your reviewer runs the other half after you submit. Marking an exercise submitted on the website reveals the defect keys and reference readings.
+- **Some material is sealed, and some isn't here at all.** The broken builds VER-01 uses and the five implementations VER-02 runs your tests against are in `course/checks/`, compressed so a search won't show them. Don't decode them. The clean builds behind each hunt, the planted-defect records and the reference answers aren't in this repository: checking a finding needs the clean build, and with it here the answers would be one `diff` away. Your checks do the half they can (does your test fail on what you were given?); your reviewer runs the other half after you submit. Marking an exercise submitted on the website reveals the defect keys and reference readings.
 - **The checks are the floor, not the grade.** Each brief says what the checks can't judge. Your reviewer covers it.
-- **Don't edit `checks/`, `tally/` or the hunt material.** Your tests go where each brief says. If you think a check is wrong, say so in your pull request, or use **Flag** on the exercise page of the website.
+- **Don't edit `course/`, `tally/` or the hunt material.** Your tests go where each brief says. If you think a check is wrong, say so in your pull request, or use **Flag** on the exercise page of the website.

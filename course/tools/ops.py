@@ -139,7 +139,7 @@ def load(ex: str, build: t.Build, name: str, args: list[str]) -> int:
     out = REPO / ex / "runs" / f"run-{stamp}.json"
     if "--url" not in args:
         args = ["--url", f"http://127.0.0.1:{PORT}", *args]
-    cmd = [sys.executable, str(REPO / "tools" / "loadgen.py"), "--scenario", str(scenario), "--seed", str(REPO / ex / "runs" / "seed.json"),
+    cmd = [sys.executable, str(REPO / "course" / "tools" / "loadgen.py"), "--scenario", str(scenario), "--seed", str(REPO / ex / "runs" / "seed.json"),
            "--database-url", database_url(name), "--pid-file", str(REPO / ex / "runs" / "server.pid"),
            "--build", str(build.root.relative_to(REPO)), "--out", str(out), *args]
     return subprocess.run(cmd).returncode

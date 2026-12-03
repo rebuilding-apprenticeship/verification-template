@@ -40,7 +40,7 @@ Run them with `python run.py run VER-05`, or one file: `python run.py run VER-05
 
 **Runs are deterministic.** Hypothesis is derandomised and fast-check uses a fixed seed, so a property that fails, fails every time. A failure is never "just random input". It's an input the code gets wrong, or a property that's wrong.
 
-The builds are sealed in `checks/ver05/builds.sealed`, compressed so they don't turn up in a search. Don't decode them. The exercise is to find what's wrong from the contract, through your properties.
+The builds are sealed in `course/checks/ver05/builds.sealed`, compressed so they don't turn up in a search. Don't decode them. The exercise is to find what's wrong from the contract, through your properties.
 
 ## Deliverables
 
