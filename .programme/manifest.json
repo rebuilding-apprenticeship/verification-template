@@ -1,6 +1,6 @@
 {
  "template": "rebuilding-apprenticeship/verification-template",
- "version": "2d2c218e49bc",
+ "version": "5cf8d43368ca",
  "files": {
   ".devcontainer/devcontainer.json": "20034baac0b0013f327718e667aecdb1db52b151ffd7f307c3f94f06a1a82099",
   ".devcontainer/setup.sh": "671250e95e64a1a08d3a14f3b000e832439b6363c84faa9a0fc938690ee41faa",
@@ -8,8 +8,8 @@
   ".github/workflows/checks.yml": "ae0e13891ea4bbae9596d0b8e3ef8be33941aa18bbb35f8730e787bccd15be15",
   ".gitignore": "a0bbbdb70ab546f48abb54d634973a015bebbcf45bd35f7bf897f5e4d091ac65",
   ".programme/update.py": "01f36510847d7ab05f611de329f8baafdae7b988635263885d22eae225583b36",
-  "LICENSE": "a6cd2334f9f18d8951ab0a238c2a18b2b19289125dcab07949fc8a5f7bb5f5f5",
-  "LICENSE-CONTENT.md": "84c6e794187569e9afb556ef7e8f9cf7e97ae6acb16c0b2cc8cd0fb8893f8091",
+  "LICENSE": "99076fe6bbd3115a2a4c84adfba0dc071e4f7d681e6d1d6b33c0875fca944364",
+  "LICENSE-CONTENT.md": "a19519a00bdd9e756c0cf42249b1cb52f4949b8d06988b7841492657ca934606",
   "README.md": "2fa31f49358a92c6b6058c6ecabcbeda9de5b9c1c41675b28165ae92f5b319fe",
   "VER-01/claims.md": "4c79f67b35eecdec26fe2e1b26b85b07dd471c43eb83851e3d2265d85750a9cb",
   "VER-01/test-levels-template.md": "c5a29222aa74a1a1279e0afffdf6f411c76bab959406c400963b0488bea19447",
