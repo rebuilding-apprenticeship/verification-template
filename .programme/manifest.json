@@ -1,13 +1,13 @@
 {
  "template": "rebuilding-apprenticeship/verification-template",
- "version": "06fcb9fe1054",
+ "version": "2d2c218e49bc",
  "files": {
   ".devcontainer/devcontainer.json": "20034baac0b0013f327718e667aecdb1db52b151ffd7f307c3f94f06a1a82099",
   ".devcontainer/setup.sh": "671250e95e64a1a08d3a14f3b000e832439b6363c84faa9a0fc938690ee41faa",
   ".githooks/pre-commit": "bd2316105be34237ab12c6eb8db6805b2b2f7c0c7ae457328808fbd6d6d0a238",
   ".github/workflows/checks.yml": "ae0e13891ea4bbae9596d0b8e3ef8be33941aa18bbb35f8730e787bccd15be15",
   ".gitignore": "a0bbbdb70ab546f48abb54d634973a015bebbcf45bd35f7bf897f5e4d091ac65",
-  ".programme/update.py": "8b014e3e489c86fd43f318cf45d182ed209c7b43fa701e732f672f383a520e61",
+  ".programme/update.py": "01f36510847d7ab05f611de329f8baafdae7b988635263885d22eae225583b36",
   "LICENSE": "a6cd2334f9f18d8951ab0a238c2a18b2b19289125dcab07949fc8a5f7bb5f5f5",
   "LICENSE-CONTENT.md": "84c6e794187569e9afb556ef7e8f9cf7e97ae6acb16c0b2cc8cd0fb8893f8091",
   "README.md": "2fa31f49358a92c6b6058c6ecabcbeda9de5b9c1c41675b28165ae92f5b319fe",
