@@ -41,6 +41,10 @@ python run.py check VER-01               # run the checks
 python run.py submit VER-01              # commit, push, and print the pull-request link
 ```
 
+## Keeping up to date
+
+Now and then the programme fixes a check or clarifies a brief. `python run.py doctor` tells you when there's something new, and `python run.py update` brings it in: it changes only files you haven't touched, commits the update on `main`, and merges it into the branch you're on. Your code and write-ups are never changed; if a file you've edited also changed in the programme, it's left alone and listed. `python run.py update --dry-run` shows what it would do.
+
 ## Exercises
 
 | Week | Exercise | Brief |
